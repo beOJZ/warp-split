@@ -1,0 +1,81 @@
+name: Build WARP Split v0.2 KernelSU Module
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Test & Vet Go Core
+        working-directory: core
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Cross-compile warp-split-core (linux/arm64)
+        working-directory: core
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: arm64
+        run: |
+          go build -trimpath -ldflags="-s -w" -o ../module/bin/warp-split-core ./cmd/warp-split-core
+          file ../module/bin/warp-split-core
+          ls -lh ../module/bin/warp-split-core
+
+      - name: Download latest GeoIP & GeoSite databases
+        run: |
+          mkdir -p module/data
+          curl -fsSL --retry 3 -o module/data/geoip.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
+          curl -fsSL --retry 3 -o module/data/geosite.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
+          ls -lh module/data/
+
+      - name: Normalize line endings & verify shell syntax
+        run: |
+          find module -type f \( -name "*.sh" -o -name "*.conf" -o -name "module.prop" \) -exec sed -i 's/\r$//' {} +
+          sh -n module/customize.sh
+          sh -n module/service.sh
+          sh -n module/action.sh
+          sh -n module/uninstall.sh
+          sh -n module/bin/warp-split.sh
+
+      - name: Read version from module.prop
+        id: meta
+        run: |
+          VERSION=$(grep '^version=' module/module.prop | cut -d'=' -f2)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Package KernelSU Module ZIP
+        run: |
+          mkdir -p dist
+          chmod +x module/customize.sh module/service.sh module/action.sh module/uninstall.sh module/bin/warp-split.sh module/bin/warp-split-core
+          cd module
+          zip -r9 "../dist/warp-split-${{ steps.meta.outputs.version }}.zip" .
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warp-split-${{ steps.meta.outputs.version }}
+          path: dist/*.zip
+
+      - name: Create GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
