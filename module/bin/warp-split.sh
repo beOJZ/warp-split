@@ -1,0 +1,606 @@
+#!/system/bin/sh
+export PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/system/bin:/vendor/bin:$PATH"
+
+MODDIR="${0%/*}/.."
+CORE_BIN="$MODDIR/bin/warp-split-core"
+DATA_DIR="/data/adb/warp_split"
+GEO_DIR="$DATA_DIR/data"
+CONF_FILE="$DATA_DIR/warp_split.conf"
+PID_FILE="$DATA_DIR/daemon.pid"
+CORE_PID_FILE="$DATA_DIR/core.pid"
+LOG_FILE="$DATA_DIR/warp_split.log"
+CORE_LOG_FILE="$DATA_DIR/core.log"
+STATE_FILE="$DATA_DIR/last_state"
+LOCK_DIR="$DATA_DIR/.lock"
+
+# 固定路由优先级（高于 Android VPN 的 13000）
+PREF_TPROXY=9900
+PREF_DIRECT_MARK=9901
+PREF_PROXY_MARK=9902
+PREF_PLAY_FIX=10000
+
+TABLE_TPROXY=100
+MARK_TPROXY="0x10000000/0xff000000"
+MARK_DIRECT="0x20000000/0xff000000"
+MARK_PROXY="0x30000000/0xff000000"
+MARK_BYPASS="0x40000000/0xff000000"
+
+mkdir -p "$DATA_DIR" "$GEO_DIR"
+
+ipt() {
+    iptables -w 2 "$@"
+}
+
+ip6t() {
+    ip6tables -w 2 "$@"
+}
+
+log() {
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "[$ts] $*" >> "$LOG_FILE"
+    if [ -f "$LOG_FILE" ] && [ "$(wc -l < "$LOG_FILE")" -gt 300 ]; then
+        tail -n 150 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
+    fi
+}
+
+acquire_lock() {
+    local retry=0
+    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+        retry=$((retry + 1))
+        [ "$retry" -ge 40 ] && return 1
+        sleep 0.1
+    done
+    return 0
+}
+
+release_lock() {
+    rmdir "$LOCK_DIR" 2>/dev/null
+}
+
+load_conf() {
+    ENABLED=1
+    MODE="bypass_cn"
+    FIX_GOOGLE_PLAY=1
+    PLAY_STORE_PKG="com.android.vending"
+    POLL_INTERVAL=3
+    VPN_IFACE="tun0"
+    TPROXY_PORT=7894
+    DNS_PORT=1053
+    CN_DNS="223.5.5.5:53,119.29.29.29:53"
+    PROXY_DNS="1.1.1.1:53,8.8.8.8:53"
+    CUSTOM_DIRECT_DOMAINS=""
+    CUSTOM_PROXY_DOMAINS=""
+
+    if [ ! -f "$CONF_FILE" ] && [ -f "$MODDIR/config/warp_split.conf" ]; then
+        cp -f "$MODDIR/config/warp_split.conf" "$CONF_FILE"
+    fi
+    [ -f "$CONF_FILE" ] && . "$CONF_FILE"
+}
+
+get_pkg_uids() {
+    local pkg="$1"
+    cmd package list packages -U "$pkg" 2>/dev/null | awk -v p="package:${pkg}" '
+        $1 == p {
+            sub(/^uid:/, "", $2)
+            gsub(/,/, " ", $2)
+            print $2
+        }
+    '
+}
+
+# 动态获取 Cloudflare One 自身所有 UID，防止外层隧道流量回环
+get_cf_uids() {
+    cmd package list packages -U 2>/dev/null | awk '
+        $1 ~ /^package:com\.cloudflare\./ {
+            sub(/^uid:/, "", $2)
+            gsub(/,/, " ", $2)
+            print $2
+        }
+    '
+}
+
+get_vpn_table() {
+    ip link show "$VPN_IFACE" 2>/dev/null | grep -q "UP" || return 1
+    local tbl
+    tbl=$(ip route show table all 2>/dev/null | awk -v dev="$VPN_IFACE" '
+        $1 == "default" {
+            d=""; t=""
+            for (i=1; i<=NF; i++) {
+                if ($i == "dev") d=$(i+1)
+                if ($i == "table") t=$(i+1)
+            }
+            if (d == dev && t != "") { print t; exit }
+        }
+    ')
+    if [ -n "$tbl" ]; then
+        echo "$tbl"
+        return 0
+    fi
+    awk -v dev="$VPN_IFACE" '$2 == dev { print $1; exit }' /data/misc/net/rt_tables 2>/dev/null
+}
+
+get_direct_table() {
+    local dev tbl
+    for dev in wlan0 wlan1 eth0; do
+        if ip link show "$dev" 2>/dev/null | grep -Eq "state UP|LOWER_UP"; then
+            tbl=$(ip route show table all 2>/dev/null | awk -v target="$dev" '
+                $1 == "default" {
+                    d=""; t=""
+                    for (i=1; i<=NF; i++) {
+                        if ($i == "dev") d=$(i+1)
+                        if ($i == "table") t=$(i+1)
+                    }
+                    if (d == target && t != "") { print t; exit }
+                }
+            ')
+            if [ -n "$tbl" ]; then
+                echo "$tbl"
+                return 0
+            fi
+        fi
+    done
+
+    ip route show table all 2>/dev/null | awk -v vpn="$VPN_IFACE" '
+        $1 == "default" {
+            d=""; t=""
+            for (i=1; i<=NF; i++) {
+                if ($i == "dev") d=$(i+1)
+                if ($i == "table") t=$(i+1)
+            }
+            if (d != "" && t != "" && d != vpn && d !~ /^(lo|dummy|p2p|ap|tun|wlan|rmnet_r)/) {
+                print t; exit
+            }
+        }
+    '
+}
+
+clear_iptables() {
+    # IPv4 mangle & nat
+    ipt -t mangle -D PREROUTING -j WARP_SPLIT_PRE 2>/dev/null
+    ipt -t mangle -D OUTPUT -j WARP_SPLIT_OUT 2>/dev/null
+    ipt -t mangle -F WARP_SPLIT_PRE 2>/dev/null
+    ipt -t mangle -X WARP_SPLIT_PRE 2>/dev/null
+    ipt -t mangle -F WARP_SPLIT_OUT 2>/dev/null
+    ipt -t mangle -X WARP_SPLIT_OUT 2>/dev/null
+
+    ipt -t nat -D OUTPUT -j WARP_SPLIT_DNS 2>/dev/null
+    ipt -t nat -F WARP_SPLIT_DNS 2>/dev/null
+    ipt -t nat -X WARP_SPLIT_DNS 2>/dev/null
+
+    # IPv6 mangle, nat & filter
+    ip6t -t mangle -D PREROUTING -j WARP_SPLIT_PRE6 2>/dev/null
+    ip6t -t mangle -D OUTPUT -j WARP_SPLIT_OUT6 2>/dev/null
+    ip6t -t mangle -F WARP_SPLIT_PRE6 2>/dev/null
+    ip6t -t mangle -X WARP_SPLIT_PRE6 2>/dev/null
+    ip6t -t mangle -F WARP_SPLIT_OUT6 2>/dev/null
+    ip6t -t mangle -X WARP_SPLIT_OUT6 2>/dev/null
+
+    ip6t -t nat -D OUTPUT -j WARP_SPLIT_DNS6 2>/dev/null
+    ip6t -t nat -F WARP_SPLIT_DNS6 2>/dev/null
+    ip6t -t nat -X WARP_SPLIT_DNS6 2>/dev/null
+
+    ip6t -t filter -D OUTPUT -j WARP_SPLIT_DNS6_BLK 2>/dev/null
+    ip6t -t filter -F WARP_SPLIT_DNS6_BLK 2>/dev/null
+    ip6t -t filter -X WARP_SPLIT_DNS6_BLK 2>/dev/null
+}
+
+clear_ip_rules() {
+    local i pref
+    for pref in "$PREF_TPROXY" "$PREF_DIRECT_MARK" "$PREF_PROXY_MARK" "$PREF_PLAY_FIX"; do
+        i=0
+        while [ "$i" -lt 64 ] && ip rule del pref "$pref" 2>/dev/null; do
+            i=$((i + 1))
+        done
+        i=0
+        while [ "$i" -lt 64 ] && ip -6 rule del pref "$pref" 2>/dev/null; do
+            i=$((i + 1))
+        done
+    done
+    ip route flush table "$TABLE_TPROXY" 2>/dev/null
+    ip -6 route flush table "$TABLE_TPROXY" 2>/dev/null
+}
+
+stop_core() {
+    if [ -f "$CORE_PID_FILE" ]; then
+        local cpid
+        cpid="$(cat "$CORE_PID_FILE" 2>/dev/null)"
+        if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+            kill "$cpid" 2>/dev/null
+            sleep 0.3
+            kill -9 "$cpid" 2>/dev/null
+        fi
+        rm -f "$CORE_PID_FILE"
+    fi
+}
+
+is_core_running() {
+    if [ -f "$CORE_PID_FILE" ]; then
+        local cpid
+        cpid="$(cat "$CORE_PID_FILE" 2>/dev/null)"
+        [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+start_core() {
+    stop_core
+    if [ ! -x "$CORE_BIN" ]; then
+        log "错误: 找不到可执行核心 $CORE_BIN，已跳过 TPROXY 拦截以防断网"
+        return 1
+    fi
+
+    # 补充默认数据库（如数据目录为空）
+    for db in geoip.dat geosite.dat; do
+        if [ ! -f "$GEO_DIR/$db" ] && [ -f "$MODDIR/data/$db" ]; then
+            cp -f "$MODDIR/data/$db" "$GEO_DIR/$db"
+        fi
+    done
+
+    nohup "$CORE_BIN"         -mode "$MODE"         -tproxy-port "$TPROXY_PORT"         -dns-port "$DNS_PORT"         -geoip "$GEO_DIR/geoip.dat"         -geosite "$GEO_DIR/geosite.dat"         -cn-dns "$CN_DNS"         -proxy-dns "$PROXY_DNS"         -custom-direct "$CUSTOM_DIRECT_DOMAINS"         -custom-proxy "$CUSTOM_PROXY_DOMAINS"         > "$CORE_LOG_FILE" 2>&1 &
+
+    local cpid=$!
+    echo "$cpid" > "$CORE_PID_FILE"
+    sleep 0.5
+    if ! kill -0 "$cpid" 2>/dev/null; then
+        log "错误: warp-split-core 启动失败，请查看 $CORE_LOG_FILE"
+        rm -f "$CORE_PID_FILE"
+        return 1
+    fi
+    log "warp-split-core 已启动 (PID=$cpid, mode=$MODE)"
+    return 0
+}
+
+apply_play_store_fix() {
+    local vpn_tbl="$1"
+    local uid count=0
+    [ "$FIX_GOOGLE_PLAY" != "1" ] && return 0
+    for uid in $(get_pkg_uids "$PLAY_STORE_PKG"); do
+        ip rule add pref "$PREF_PLAY_FIX" uidrange "${uid}-${uid}" lookup "$vpn_tbl" 2>/dev/null
+        ip -6 rule add pref "$PREF_PLAY_FIX" uidrange "${uid}-${uid}" lookup "$vpn_tbl" 2>/dev/null
+        count=$((count + 1))
+    done
+    log "Google Play 修复已生效 (pref ${PREF_PLAY_FIX} -> ${vpn_tbl}, ${count} UID)"
+}
+
+apply_bypass_cn_rules() {
+    local vpn_tbl="$1"
+    local direct_tbl="$2"
+
+    # 1. 配置本地回环路由表 100 及高比特 fwmark 策略路由
+    ip route replace local 0.0.0.0/0 dev lo table "$TABLE_TPROXY" 2>/dev/null
+    ip rule add pref "$PREF_TPROXY" fwmark "$MARK_TPROXY" lookup "$TABLE_TPROXY" 2>/dev/null
+    ip rule add pref "$PREF_DIRECT_MARK" fwmark "$MARK_DIRECT" lookup "$direct_tbl" 2>/dev/null
+    ip rule add pref "$PREF_PROXY_MARK" fwmark "$MARK_PROXY" lookup "$vpn_tbl" 2>/dev/null
+
+    local has_v6=0
+    if command -v ip6tables >/dev/null 2>&1 && ip -6 route show table "$vpn_tbl" 2>/dev/null | grep -q "default"; then
+        has_v6=1
+        ip -6 route replace local ::/0 dev lo table "$TABLE_TPROXY" 2>/dev/null
+        ip -6 rule add pref "$PREF_TPROXY" fwmark "$MARK_TPROXY" lookup "$TABLE_TPROXY" 2>/dev/null
+        ip -6 rule add pref "$PREF_DIRECT_MARK" fwmark "$MARK_DIRECT" lookup "$direct_tbl" 2>/dev/null
+        ip -6 rule add pref "$PREF_PROXY_MARK" fwmark "$MARK_PROXY" lookup "$vpn_tbl" 2>/dev/null
+    fi
+
+    local cf_uids play_uids uid
+    cf_uids="$(get_cf_uids)"
+    play_uids="$(get_pkg_uids "$PLAY_STORE_PKG")"
+
+    # 2. IPv4 Split DNS 重定向 (nat OUTPUT -> 127.0.0.1:DNS_PORT)
+    ipt -t nat -N WARP_SPLIT_DNS 2>/dev/null
+    ipt -t nat -F WARP_SPLIT_DNS
+    ipt -t nat -A WARP_SPLIT_DNS -m mark --mark "$MARK_DIRECT" -j RETURN
+    ipt -t nat -A WARP_SPLIT_DNS -m mark --mark "$MARK_PROXY" -j RETURN
+    ipt -t nat -A WARP_SPLIT_DNS -m mark --mark "$MARK_BYPASS" -j RETURN
+    for uid in $cf_uids; do
+        ipt -t nat -A WARP_SPLIT_DNS -m owner --uid-owner "$uid" -j RETURN
+    done
+    # 放行 Android network_stack (UID 1073)，避免影响系统 VALIDATED 探测
+    ipt -t nat -A WARP_SPLIT_DNS -m owner --uid-owner 1073 -j RETURN
+    ipt -t nat -A WARP_SPLIT_DNS -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+    ipt -t nat -A WARP_SPLIT_DNS -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+    ipt -t nat -I OUTPUT 1 -j WARP_SPLIT_DNS
+
+    # 3. IPv4 mangle OUTPUT（标记流量到回环表 100）
+    ipt -t mangle -N WARP_SPLIT_OUT 2>/dev/null
+    ipt -t mangle -F WARP_SPLIT_OUT
+    ipt -t mangle -A WARP_SPLIT_OUT -m mark --mark "$MARK_DIRECT" -j RETURN
+    ipt -t mangle -A WARP_SPLIT_OUT -m mark --mark "$MARK_PROXY" -j RETURN
+    ipt -t mangle -A WARP_SPLIT_OUT -m mark --mark "$MARK_BYPASS" -j RETURN
+    # 放行本地发往本机地址的流量
+    ipt -t mangle -A WARP_SPLIT_OUT -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null
+    # 放行 Cloudflare One 外层隧道与系统网络验证 UID
+    for uid in $cf_uids; do
+        ipt -t mangle -A WARP_SPLIT_OUT -m owner --uid-owner "$uid" -j RETURN
+    done
+    ipt -t mangle -A WARP_SPLIT_OUT -m owner --uid-owner 1073 -j RETURN
+    # 放行 Google Play Store，保持 v0.1 原生 pref 10000 隧道修复不受干扰
+    if [ "$FIX_GOOGLE_PLAY" = "1" ]; then
+        for uid in $play_uids; do
+            ipt -t mangle -A WARP_SPLIT_OUT -m owner --uid-owner "$uid" -j RETURN
+        done
+    fi
+    # 放行私有/局域网/保留网段
+    for cidr in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
+        ipt -t mangle -A WARP_SPLIT_OUT -d "$cidr" -j RETURN
+    done
+    # 53 端口已由 WARP_SPLIT_DNS 处理
+    ipt -t mangle -A WARP_SPLIT_OUT -p udp --dport 53 -j RETURN
+    ipt -t mangle -A WARP_SPLIT_OUT -p tcp --dport 53 -j RETURN
+    # 其余 TCP/UDP 打 TPROXY 标记
+    ipt -t mangle -A WARP_SPLIT_OUT -p tcp -j MARK --set-xmark "$MARK_TPROXY"
+    ipt -t mangle -A WARP_SPLIT_OUT -p udp -j MARK --set-xmark "$MARK_TPROXY"
+    ipt -t mangle -I OUTPUT 1 -j WARP_SPLIT_OUT
+
+    # 4. IPv4 mangle PREROUTING（将 lo 回环进入的标记包交给 TPROXY）
+    ipt -t mangle -N WARP_SPLIT_PRE 2>/dev/null
+    ipt -t mangle -F WARP_SPLIT_PRE
+    ipt -t mangle -A WARP_SPLIT_PRE -i lo -m mark --mark "$MARK_TPROXY" -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port "$TPROXY_PORT" --tproxy-mark "$MARK_TPROXY"
+    ipt -t mangle -A WARP_SPLIT_PRE -i lo -m mark --mark "$MARK_TPROXY" -p udp -j TPROXY --on-ip 127.0.0.1 --on-port "$TPROXY_PORT" --tproxy-mark "$MARK_TPROXY"
+    ipt -t mangle -I PREROUTING 1 -j WARP_SPLIT_PRE
+
+    # 5. IPv6 TPROXY 与 DNS 处理
+    if [ "$has_v6" = "1" ]; then
+        # 优先尝试 ip6tables nat 重定向 53；不支持时拒绝 IPv6 53 让客户端回落到 IPv4 Split DNS（仍可返回 AAAA）
+        if ip6t -t nat -N WARP_SPLIT_DNS6 2>/dev/null; then
+            ip6t -t nat -F WARP_SPLIT_DNS6
+            ip6t -t nat -A WARP_SPLIT_DNS6 -m mark --mark "$MARK_DIRECT" -j RETURN
+            ip6t -t nat -A WARP_SPLIT_DNS6 -m mark --mark "$MARK_PROXY" -j RETURN
+            ip6t -t nat -A WARP_SPLIT_DNS6 -m mark --mark "$MARK_BYPASS" -j RETURN
+            for uid in $cf_uids; do
+                ip6t -t nat -A WARP_SPLIT_DNS6 -m owner --uid-owner "$uid" -j RETURN
+            done
+            ip6t -t nat -A WARP_SPLIT_DNS6 -m owner --uid-owner 1073 -j RETURN
+            ip6t -t nat -A WARP_SPLIT_DNS6 -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+            ip6t -t nat -A WARP_SPLIT_DNS6 -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+            ip6t -t nat -I OUTPUT 1 -j WARP_SPLIT_DNS6
+        else
+            ip6t -t filter -N WARP_SPLIT_DNS6_BLK 2>/dev/null
+            ip6t -t filter -F WARP_SPLIT_DNS6_BLK
+            ip6t -t filter -A WARP_SPLIT_DNS6_BLK -m mark --mark "$MARK_DIRECT" -j RETURN
+            ip6t -t filter -A WARP_SPLIT_DNS6_BLK -m mark --mark "$MARK_PROXY" -j RETURN
+            ip6t -t filter -A WARP_SPLIT_DNS6_BLK -m mark --mark "$MARK_BYPASS" -j RETURN
+            for uid in $cf_uids; do
+                ip6t -t filter -A WARP_SPLIT_DNS6_BLK -m owner --uid-owner "$uid" -j RETURN
+            done
+            ip6t -t filter -A WARP_SPLIT_DNS6_BLK -m owner --uid-owner 1073 -j RETURN
+            ip6t -t filter -A WARP_SPLIT_DNS6_BLK -p udp --dport 53 -j REJECT
+            ip6t -t filter -A WARP_SPLIT_DNS6_BLK -p tcp --dport 53 -j REJECT
+            ip6t -t filter -I OUTPUT 1 -j WARP_SPLIT_DNS6_BLK
+        fi
+
+        ip6t -t mangle -N WARP_SPLIT_OUT6 2>/dev/null
+        ip6t -t mangle -F WARP_SPLIT_OUT6
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -m mark --mark "$MARK_DIRECT" -j RETURN
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -m mark --mark "$MARK_PROXY" -j RETURN
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -m mark --mark "$MARK_BYPASS" -j RETURN
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null
+        for uid in $cf_uids; do
+            ip6t -t mangle -A WARP_SPLIT_OUT6 -m owner --uid-owner "$uid" -j RETURN
+        done
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -m owner --uid-owner 1073 -j RETURN
+        if [ "$FIX_GOOGLE_PLAY" = "1" ]; then
+            for uid in $play_uids; do
+                ip6t -t mangle -A WARP_SPLIT_OUT6 -m owner --uid-owner "$uid" -j RETURN
+            done
+        fi
+        for cidr6 in ::1/128 fc00::/7 fe80::/10 ff00::/8; do
+            ip6t -t mangle -A WARP_SPLIT_OUT6 -d "$cidr6" -j RETURN
+        done
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -p udp --dport 53 -j RETURN
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -p tcp --dport 53 -j RETURN
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -p tcp -j MARK --set-xmark "$MARK_TPROXY"
+        ip6t -t mangle -A WARP_SPLIT_OUT6 -p udp -j MARK --set-xmark "$MARK_TPROXY"
+        ip6t -t mangle -I OUTPUT 1 -j WARP_SPLIT_OUT6
+
+        ip6t -t mangle -N WARP_SPLIT_PRE6 2>/dev/null
+        ip6t -t mangle -F WARP_SPLIT_PRE6
+        ip6t -t mangle -A WARP_SPLIT_PRE6 -i lo -m mark --mark "$MARK_TPROXY" -p tcp -j TPROXY --on-ip ::1 --on-port "$TPROXY_PORT" --tproxy-mark "$MARK_TPROXY"
+        ip6t -t mangle -A WARP_SPLIT_PRE6 -i lo -m mark --mark "$MARK_TPROXY" -p udp -j TPROXY --on-ip ::1 --on-port "$TPROXY_PORT" --tproxy-mark "$MARK_TPROXY"
+        ip6t -t mangle -I PREROUTING 1 -j WARP_SPLIT_PRE6
+    fi
+
+    log "绕过大陆 TPROXY + Split DNS 规则已生效 (vpn=${vpn_tbl}, direct=${direct_tbl}, ipv6=${has_v6})"
+}
+
+apply_rules_internal() {
+    local force="$1"
+    load_conf
+
+    local vpn_tbl direct_tbl sig old_sig core_alive
+    vpn_tbl="$(get_vpn_table)"
+    direct_tbl="$(get_direct_table)"
+    core_alive="0"
+    is_core_running && core_alive="1"
+
+    sig="${ENABLED}|${MODE}|${FIX_GOOGLE_PLAY}|${vpn_tbl}|${direct_tbl}|${CN_DNS}|${PROXY_DNS}|${CUSTOM_DIRECT_DOMAINS}|${CUSTOM_PROXY_DOMAINS}"
+    old_sig=""
+    [ -f "$STATE_FILE" ] && old_sig="$(cat "$STATE_FILE" 2>/dev/null)"
+
+    # 若绕过大陆模式下核心意外退出，强制重建
+    if [ "$ENABLED" = "1" ] && [ "$MODE" = "bypass_cn" ] && [ -n "$vpn_tbl" ] && [ -n "$direct_tbl" ] && [ "$core_alive" = "0" ]; then
+        force="force"
+    fi
+
+    if [ "$force" != "force" ] && [ "$sig" = "$old_sig" ]; then
+        return 0
+    fi
+
+    clear_iptables
+    clear_ip_rules
+    stop_core
+    echo "$sig" > "$STATE_FILE"
+
+    if [ "$ENABLED" != "1" ]; then
+        log "服务已停用，已清理所有路由与 TPROXY 规则"
+        return 0
+    fi
+
+    if [ -z "$vpn_tbl" ]; then
+        log "未检测到活跃的 ${VPN_IFACE}，已保持清理状态"
+        return 0
+    fi
+
+    # 始终先应用 Google Play Store 修复（不动）
+    apply_play_store_fix "$vpn_tbl"
+
+    if [ "$MODE" = "global" ]; then
+        log "当前为全局 Zero Trust 模式（原生隧道零开销 + Google Play 修复）"
+        return 0
+    fi
+
+    if [ -z "$direct_tbl" ]; then
+        log "警告: 未检测到活动物理网卡，暂退回全局模式（保留 Google Play 修复）"
+        return 0
+    fi
+
+    # 启动 Go TPROXY + Split DNS 核心；只有确认存活后才下发 iptables 拦截规则
+    if start_core; then
+        apply_bypass_cn_rules "$vpn_tbl" "$direct_tbl"
+    fi
+}
+
+apply_once() {
+    acquire_lock || return 1
+    apply_rules_internal "$1"
+    release_lock
+}
+
+update_geo_files() {
+    log "开始在线更新 geoip.dat 与 geosite.dat..."
+    local tmp_ip="$GEO_DIR/geoip.dat.tmp"
+    local tmp_site="$GEO_DIR/geosite.dat.tmp"
+    local dl_ok=0
+
+    download_one() {
+        local name="$1"
+        local out="$2"
+        local u1="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/${name}"
+        local u2="https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/${name}"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --connect-timeout 15 --max-time 60 -o "$out" "$u1" ||             curl -fsSL --connect-timeout 15 --max-time 60 -o "$out" "$u2"
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -T 30 -O "$out" "$u1" || wget -q -T 30 -O "$out" "$u2"
+        else
+            return 1
+        fi
+    }
+
+    if download_one "geoip.dat" "$tmp_ip" && download_one "geosite.dat" "$tmp_site"; then
+        local sz_ip sz_site
+        sz_ip=$(wc -c < "$tmp_ip" 2>/dev/null || echo 0)
+        sz_site=$(wc -c < "$tmp_site" 2>/dev/null || echo 0)
+        if [ "$sz_ip" -gt 100000 ] && [ "$sz_site" -gt 100000 ]; then
+            mv -f "$tmp_ip" "$GEO_DIR/geoip.dat"
+            mv -f "$tmp_site" "$GEO_DIR/geosite.dat"
+            dl_ok=1
+            log "Geo 数据库更新成功 (geoip=${sz_ip}B, geosite=${sz_site}B)"
+        fi
+    fi
+
+    rm -f "$tmp_ip" "$tmp_site"
+    if [ "$dl_ok" = "1" ]; then
+        apply_once "force"
+        echo "OK"
+        return 0
+    else
+        log "Geo 数据库更新失败，已保留原有文件"
+        echo "FAILED"
+        return 1
+    fi
+}
+
+stop_daemon() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid="$(cat "$PID_FILE" 2>/dev/null)"
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+        rm -f "$PID_FILE"
+    fi
+    acquire_lock
+    clear_iptables
+    clear_ip_rules
+    stop_core
+    rm -f "$STATE_FILE"
+    log "守护进程已停止并清理所有规则"
+    release_lock
+}
+
+run_daemon() {
+    if [ -f "$PID_FILE" ]; then
+        local old_pid
+        old_pid="$(cat "$PID_FILE" 2>/dev/null)"
+        [ -n "$old_pid" ] && kill "$old_pid" 2>/dev/null
+    fi
+    echo "$$" > "$PID_FILE"
+    log "WARP Split v0.2.0 守护进程已启动 (PID=$$)"
+
+    rm -f "$STATE_FILE"
+    while true; do
+        apply_once "auto"
+        load_conf
+        sleep "${POLL_INTERVAL:-3}"
+    done
+}
+
+print_status() {
+    load_conf
+    local pid alive core_alive vpn_tbl direct_tbl api_json
+    pid="$(cat "$PID_FILE" 2>/dev/null)"
+    alive="stopped"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive="running"
+    core_alive="stopped"
+    is_core_running && core_alive="running"
+    vpn_tbl="$(get_vpn_table)"
+    direct_tbl="$(get_direct_table)"
+
+    api_json="{}"
+    if [ "$core_alive" = "running" ] && command -v curl >/dev/null 2>&1; then
+        api_json="$(curl -fsS --max-time 1 http://127.0.0.1:17895/status 2>/dev/null || echo '{}')"
+    fi
+
+    local gip_sz gsite_sz
+    gip_sz=$(wc -c < "$GEO_DIR/geoip.dat" 2>/dev/null || echo 0)
+    gsite_sz=$(wc -c < "$GEO_DIR/geosite.dat" 2>/dev/null || echo 0)
+
+    echo "ENABLED=${ENABLED}"
+    echo "MODE=${MODE}"
+    echo "FIX_GOOGLE_PLAY=${FIX_GOOGLE_PLAY}"
+    echo "DAEMON=${alive}"
+    echo "CORE=${core_alive}"
+    echo "VPN_TABLE=${vpn_tbl:-disconnected}"
+    echo "DIRECT_TABLE=${direct_tbl:-none}"
+    echo "CN_DNS=${CN_DNS}"
+    echo "PROXY_DNS=${PROXY_DNS}"
+    echo "CUSTOM_DIRECT_DOMAINS=${CUSTOM_DIRECT_DOMAINS}"
+    echo "CUSTOM_PROXY_DOMAINS=${CUSTOM_PROXY_DOMAINS}"
+    echo "GEOIP_SIZE=${gip_sz}"
+    echo "GEOSITE_SIZE=${gsite_sz}"
+    echo "---CORE_JSON---"
+    echo "$api_json"
+    echo "---RULES_V4---"
+    ip rule show | grep -E "^(${PREF_TPROXY}|${PREF_DIRECT_MARK}|${PREF_PROXY_MARK}|${PREF_PLAY_FIX}):"
+    echo "---LOGS---"
+    tail -n 12 "$LOG_FILE" 2>/dev/null
+}
+
+case "$1" in
+    daemon) run_daemon ;;
+    reload|apply) apply_once "force" ;;
+    update-geo) update_geo_files ;;
+    clear)
+        acquire_lock
+        clear_iptables
+        clear_ip_rules
+        stop_core
+        rm -f "$STATE_FILE"
+        log "已执行手动紧急清理所有规则"
+        release_lock
+        ;;
+    stop) stop_daemon ;;
+    status) print_status ;;
+    *)
+        echo "Usage: $0 {daemon|reload|update-geo|clear|stop|status}"
+        exit 1
+        ;;
+esac

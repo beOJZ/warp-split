@@ -1,0 +1,33 @@
+#!/system/bin/sh
+SKIPUNZIP=0
+
+DATA_DIR="/data/adb/warp_split"
+mkdir -p "$DATA_DIR/data"
+
+if [ ! -f "$DATA_DIR/warp_split.conf" ]; then
+    cp -f "$MODPATH/config/warp_split.conf" "$DATA_DIR/warp_split.conf"
+    ui_print "- 已初始化 v0.2.0 配置: $DATA_DIR/warp_split.conf"
+else
+    ui_print "- 保留已有 v0.2.0 配置: $DATA_DIR/warp_split.conf"
+fi
+
+# 安装或补充默认 GeoIP / GeoSite 数据库
+for db in geoip.dat geosite.dat; do
+    if [ -f "$MODPATH/data/$db" ] && [ ! -f "$DATA_DIR/data/$db" ]; then
+        cp -f "$MODPATH/data/$db" "$DATA_DIR/data/$db"
+        ui_print "- 已复制数据库: $db"
+    fi
+done
+
+chmod 0755 "$MODPATH/service.sh"
+chmod 0755 "$MODPATH/uninstall.sh"
+chmod 0755 "$MODPATH/action.sh"
+chmod 0755 "$MODPATH/bin/warp-split.sh"
+[ -f "$MODPATH/bin/warp-split-core" ] && chmod 0755 "$MODPATH/bin/warp-split-core"
+chmod 0644 "$DATA_DIR/warp_split.conf"
+
+if [ ! -x "$MODPATH/bin/warp-split-core" ]; then
+    ui_print "! 警告: 未检测到 warp-split-core 二进制，请使用 GitHub Actions 构建的 Release ZIP"
+fi
+
+ui_print "- WARP Split v0.2.0 安装完成，重启后生效"
