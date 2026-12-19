@@ -60,7 +60,7 @@
 </head>
 <body>
   <h1>
-    <span>WARP Split <small style="color:var(--muted)">v0.2.0</small></span>
+    <span>WARP Split <small style="color:var(--muted)">v0.2.1</small></span>
     <span id="daemonBadge" class="badge">检测中...</span>
   </h1>
 
@@ -76,7 +76,7 @@
         <small>全流量走隧道（零开销）</small>
       </div>
     </div>
-    <div class="pill">● Google Play 商店修复已固定启用（com.android.vending → tun0）</div>
+    <div class="pill">● 仅在 Cloudflare One 连接时接管流量和 Google Play</div>
     <div class="row">
       <button id="toggleBtn" class="act" onclick="toggleEnable()">停用服务</button>
       <button class="act secondary" onclick="refreshStatus()">刷新状态</button>
@@ -188,12 +188,16 @@
         renderModeButtons();
 
         const badge = document.getElementById("daemonBadge");
-        const ok = kv.DAEMON === "running" && state.enabled === "1" && (state.mode === "global" || kv.CORE === "running");
-        badge.textContent = state.enabled !== "1" ? "已停用" : (ok ? "运行中" : "核心未就绪");
+        const waiting = kv.VPN_TABLE === "disconnected";
+        const ok = kv.DAEMON === "running" && state.enabled === "1" && !waiting &&
+          (state.mode === "global" || kv.CORE === "running");
+        badge.textContent = state.enabled !== "1" ? "已停用" :
+          kv.DAEMON !== "running" ? "守护进程未运行" :
+          waiting ? "等待 Cloudflare One 连接" : ok ? "运行中" : "核心未就绪";
         badge.className = "badge " + (ok ? "ok" : "off");
 
         document.getElementById("toggleBtn").textContent = state.enabled === "1" ? "停用服务" : "启用服务";
-        document.getElementById("vpnTable").textContent = kv.VPN_TABLE || "-";
+        document.getElementById("vpnTable").textContent = waiting ? "未接管" : kv.VPN_TABLE || "-";
         document.getElementById("directTable").textContent = kv.DIRECT_TABLE || "-";
         document.getElementById("cnDns").value = kv.CN_DNS || "223.5.5.5:53,119.29.29.29:53";
         document.getElementById("proxyDns").value = kv.PROXY_DNS || "1.1.1.1:53,8.8.8.8:53";

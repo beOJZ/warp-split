@@ -53,6 +53,7 @@ jobs:
           sh -n module/action.sh
           sh -n module/uninstall.sh
           sh -n module/bin/warp-split.sh
+          sh tests/lifecycle.sh
 
       - name: Read version from module.prop
         id: meta

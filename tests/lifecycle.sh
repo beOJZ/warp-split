@@ -1,0 +1,113 @@
+#!/bin/sh
+# Run from repo root with sh tests/lifecycle.sh. Network commands are stubs.
+set -e
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export WS_TEST_DIR="$tmp"
+sed -e '/^case "\$1" in/,$d' -e 's|^DATA_DIR=.*|DATA_DIR="$WS_TEST_DIR"|' module/bin/warp-split.sh > "$tmp/functions.sh"
+grep -q '^apply_rules_internal()' "$tmp/functions.sh"
+set +e
+. "$tmp/functions.sh"
+# Test definitions are sourced with an isolated DATA_DIR and no real network writes.
+fail() { echo "FAIL: $*" >&2; exit 1; }
+TRACE="$DATA_DIR/trace"
+ip() {
+    case "$*" in
+        "link show tun0") echo 'tun0: <UP,LOWER_UP>' ;;
+        "link show wlan0") echo 'wlan0: <UP,LOWER_UP>' ;;
+        "route show table all") echo "default dev tun0 table $table"; echo "default dev wlan0 table 1024" ;;
+        "-6 route show table "*) echo "default dev tun0" ;;
+        *) echo "ip $*" >> "$TRACE" ;;
+    esac
+}
+cmd() {
+    echo 'package:com.cloudflare.cloudflareoneagent uid:10340'
+    echo 'package:com.android.vending uid:10114,1010114'
+}
+dumpsys() {
+    [ "$mock_pkg" != none ] || return 0
+    echo "NetworkAgentInfo{network{104} ni{VPN CONNECTED extra: VPN:$mock_pkg} lp{{InterfaceName: $iface LinkAddresses: []}} OwnerUid: $uid }"
+    if [ "$multi" = 1 ]; then echo 'NetworkAgentInfo{ni{VPN CONNECTED extra: VPN:other}'; fi
+}
+ipt() { echo "ipt $*" >> "$TRACE"; }
+ip6t() { echo "ip6t $*" >> "$TRACE"; }
+ip6tables() { :; }
+start_core() { echo core-start >> "$TRACE"; }
+stop_core() { echo core-stop >> "$TRACE"; }
+is_core_running() { return 0; }
+load_conf() {
+    ENABLED=1
+    FIX_GOOGLE_PLAY=1
+    PLAY_STORE_PKG=com.android.vending
+    VPN_IFACE=tun0
+    MODE=$mode
+    DNS_PORT=1053
+    TPROXY_PORT=7894
+}
+no_state() { [ ! -e "$STATE_FILE" ] && [ ! -e "$RULES" ] || fail "leftover state"; }
+check_lock() {
+    if flock -n 0 < "$LOCK_FILE"; then fail "concurrent lock"; fi
+    return 0
+}
+with_lock check_lock || fail "lock"
+with_lock check_lock || fail "release"
+# Reproduce abrupt exit while holding the lock, without killing a real daemon.
+sh -c 'flock -n 0 || exit 1; echo ok > "$1"; while :; do sleep 1 </dev/null; done' sh "$TRACE" 0<>"$LOCK_FILE" &
+holder=$!
+i=0
+while [ ! -s "$TRACE" ] && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i+1)); done
+[ -s "$TRACE" ] || fail "holder did not start"
+kill -9 "$holder" || fail kill
+wait "$holder" 2>/dev/null || :
+with_lock check_lock || fail "SIGKILL recovery"
+echo 'PASS SIGKILL recovery'
+mkdir "$DATA_DIR/.lock" || fail mkdir
+with_lock register_daemon || fail daemon
+[ ! -d "$DATA_DIR/.lock" ] || fail "old lock"
+: > "$TRACE"
+table=1083
+iface=tun0
+uid=10340
+multi=0
+mode=bypass_cn
+for mock_pkg in none com.other.vpn com.cloudflare.cloudflareoneagent.fake; do
+    apply_once force || fail "$mock_pkg"
+    no_state
+done
+mock_pkg=$CF_PACKAGE
+uid=10040
+apply_once auto
+no_state
+uid=10340
+multi=1
+apply_once auto
+no_state
+multi=0
+iface=tun2
+apply_once auto
+no_state
+iface=tun0
+[ ! -s "$TRACE" ] || fail "idle touched network"
+apply_once auto || fail "connect"
+grep -q 'rule add pref 10000 uidrange 10114-10114 lookup 1083' "$TRACE" || fail play
+grep -q 'core-start' "$TRACE" || fail core
+grep -q 'WARP_SPLIT_OUT' "$TRACE" || fail firewall
+apply_once auto
+[ "$(grep -c core-start "$TRACE")" = 1 ] || fail "unstable"
+mock_pkg=com.other.vpn
+apply_once auto
+no_state
+grep -q 'ip -6 rule del pref 10000 uidrange 10114-10114 lookup 1083' "$TRACE" || fail "IPv6 cleanup"
+grep -q 'ip -4 rule del pref 10000 uidrange 10114-10114 lookup 1083' "$TRACE" || fail "IPv4 cleanup"
+grep -q 'route flush\|rule del pref [0-9]*$' "$TRACE" && fail "broad delete"
+[ "$(tail -1 "$TRACE")" = core-stop ] || fail "core not stopped"
+mock_pkg=$CF_PACKAGE
+table=1094
+mode=global
+apply_once auto || fail "reconnect"
+grep -q '10114-10114 lookup 1094' "$TRACE" || fail "new table"
+[ "$(grep -c core-start "$TRACE")" = 1 ] || fail "global started core"
+mock_pkg=none
+apply_once auto
+no_state
+echo 'PASS lock, stale directory, disconnected, foreign/similar/ambiguous VPN, UID, interface, bypass, global, reconnect, scoped cleanup'

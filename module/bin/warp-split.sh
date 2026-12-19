@@ -11,7 +11,10 @@ CORE_PID_FILE="$DATA_DIR/core.pid"
 LOG_FILE="$DATA_DIR/warp_split.log"
 CORE_LOG_FILE="$DATA_DIR/core.log"
 STATE_FILE="$DATA_DIR/last_state"
-LOCK_DIR="$DATA_DIR/.lock"
+LOCK_FILE="$DATA_DIR/operation.lock"
+RULES="$DATA_DIR/owned.rules.$(cat /proc/sys/kernel/random/boot_id)"
+CF_PACKAGE=com.cloudflare.cloudflareoneagent
+umask 077
 
 # 固定路由优先级（高于 Android VPN 的 13000）
 PREF_TPROXY=9900
@@ -44,18 +47,29 @@ log() {
     fi
 }
 
-acquire_lock() {
+# mksh closes nonstandard FDs on exec. Use stdin for this call only.
+# The kernel releases the lock even after SIGKILL. Never unlink its inode.
+locked_call() {
     local retry=0
-    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    while ! flock -n 0 2>/dev/null; do
         retry=$((retry + 1))
-        [ "$retry" -ge 40 ] && return 1
+        if [ "$retry" -ge 40 ]; then
+            log "操作锁超时，请检查 flock 和正在运行的任务：$1"
+            return 1
+        fi
         sleep 0.1
     done
-    return 0
+    "$@" </dev/null
 }
 
-release_lock() {
-    rmdir "$LOCK_DIR" 2>/dev/null
+with_lock() {
+    locked_call "$@" 0<>"$LOCK_FILE"
+}
+
+daemon_alive() {
+    case "$1" in ''|*[!0-9]*) return 1;; esac
+    [ -r "/proc/$1/cmdline" ] || return 1
+    tr '\000' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q '/warp-split\.sh daemon '
 }
 
 load_conf() {
@@ -100,24 +114,41 @@ get_cf_uids() {
     '
 }
 
-get_vpn_table() {
-    ip link show "$VPN_IFACE" 2>/dev/null | grep -q "UP" || return 1
-    local tbl
-    tbl=$(ip route show table all 2>/dev/null | awk -v dev="$VPN_IFACE" '
-        $1 == "default" {
-            d=""; t=""
-            for (i=1; i<=NF; i++) {
-                if ($i == "dev") d=$(i+1)
-                if ($i == "table") t=$(i+1)
-            }
-            if (d == dev && t != "") { print t; exit }
+# Require a unique connected VPN, exact app, interface and package UID.
+# A different app may immediately reuse tun0 after a disconnect.
+cf_network() {
+    local owner
+    owner=$(dumpsys connectivity 2>/dev/null | awk -v dev="$VPN_IFACE" -v pkg="$CF_PACKAGE" '
+        /NetworkAgentInfo.*ni\{VPN CONNECTED/ {
+            count++
+            if (!index($0, "extra: VPN:" pkg "}") || !index($0, "InterfaceName: " dev " ")) next
+            if (!match($0, /OwnerUid: [0-9]+/)) next
+            uid=substr($0, RSTART+10, RLENGTH-10)
         }
+        END { if (count == 1 && uid != "") print uid }
     ')
-    if [ -n "$tbl" ]; then
-        echo "$tbl"
-        return 0
-    fi
-    awk -v dev="$VPN_IFACE" '$2 == dev { print $1; exit }' /data/misc/net/rt_tables 2>/dev/null
+    [ -n "$owner" ] || return 1
+    get_pkg_uids "$CF_PACKAGE" | tr ' ' '\n' | grep -qx "$owner"
+}
+
+# Store numeric table IDs so cleanup still works after an interface disappears.
+table_id() {
+    case "$1" in
+        '') return 1 ;;
+        *[!0-9]*) awk -v n="$1" '$2 == n && $1 ~ /^[0-9]+$/ {print $1;exit}' /data/misc/net/rt_tables ;;
+        *) echo "$1" ;;
+    esac
+}
+
+get_vpn_table() {
+    local tbl
+    ip link show "$VPN_IFACE" 2>/dev/null | grep -q "UP" || return 1
+    cf_network || return 1
+    tbl=$(ip route show table all 2>/dev/null | awk -v dev="$VPN_IFACE" '
+        $1 == "default" && $2 == "dev" && $3 == dev {
+            for (i=4; i<=NF; i++) if ($i=="table") {print $(i+1); exit}
+        }')
+    table_id "$tbl"
 }
 
 get_direct_table() {
@@ -185,30 +216,40 @@ clear_iptables() {
     ip6t -t filter -X WARP_SPLIT_DNS6_BLK 2>/dev/null
 }
 
+# Only remove exact entries successfully added during this boot.
+add_owned() {
+    local family="$1" kind="$2"
+    shift 2
+    if ip "$family" "$kind" add "$@"; then
+        echo "$family $kind $*" >> "$RULES" || {
+            ip "$family" "$kind" del "$@"
+            return 1
+        }
+    else
+        log "规则添加失败: $family $kind $*"
+        return 1
+    fi
+}
+
 clear_ip_rules() {
-    local i pref
-    for pref in "$PREF_TPROXY" "$PREF_DIRECT_MARK" "$PREF_PROXY_MARK" "$PREF_PLAY_FIX"; do
-        i=0
-        while [ "$i" -lt 64 ] && ip rule del pref "$pref" 2>/dev/null; do
-            i=$((i + 1))
-        done
-        i=0
-        while [ "$i" -lt 64 ] && ip -6 rule del pref "$pref" 2>/dev/null; do
-            i=$((i + 1))
-        done
-    done
-    ip route flush table "$TABLE_TPROXY" 2>/dev/null
-    ip -6 route flush table "$TABLE_TPROXY" 2>/dev/null
+    [ -f "$RULES" ] || return 0
+    local family kind args
+    while read -r family kind args; do
+        case "$family:$kind" in -4:rule|-6:rule|-4:route|-6:route) ;; *) continue ;; esac
+        # Arguments are numeric route selectors written by add_owned.
+        ip "$family" "$kind" del $args 2>/dev/null
+    done < "$RULES"
+    rm -f "$RULES"
 }
 
 stop_core() {
     if [ -f "$CORE_PID_FILE" ]; then
         local cpid
         cpid="$(cat "$CORE_PID_FILE" 2>/dev/null)"
-        if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+        if is_core_running; then
             kill "$cpid" 2>/dev/null
             sleep 0.3
-            kill -9 "$cpid" 2>/dev/null
+            is_core_running && kill -9 "$cpid" 2>/dev/null
         fi
         rm -f "$CORE_PID_FILE"
     fi
@@ -218,7 +259,8 @@ is_core_running() {
     if [ -f "$CORE_PID_FILE" ]; then
         local cpid
         cpid="$(cat "$CORE_PID_FILE" 2>/dev/null)"
-        [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null && return 0
+        case "$cpid" in ''|*[!0-9]*) return 1;; esac
+        [ "$(readlink "/proc/$cpid/exe")" = "$(readlink -f "$CORE_BIN")" ] && return 0
     fi
     return 1
 }
@@ -256,11 +298,11 @@ apply_play_store_fix() {
     local uid count=0
     [ "$FIX_GOOGLE_PLAY" != "1" ] && return 0
     for uid in $(get_pkg_uids "$PLAY_STORE_PKG"); do
-        ip rule add pref "$PREF_PLAY_FIX" uidrange "${uid}-${uid}" lookup "$vpn_tbl" 2>/dev/null
-        ip -6 rule add pref "$PREF_PLAY_FIX" uidrange "${uid}-${uid}" lookup "$vpn_tbl" 2>/dev/null
+        add_owned -4 rule pref "$PREF_PLAY_FIX" uidrange "${uid}-${uid}" lookup "$vpn_tbl" 2>/dev/null || continue
+        add_owned -6 rule pref "$PREF_PLAY_FIX" uidrange "${uid}-${uid}" lookup "$vpn_tbl" 2>/dev/null
         count=$((count + 1))
     done
-    log "Google Play 修复已生效 (pref ${PREF_PLAY_FIX} -> ${vpn_tbl}, ${count} UID)"
+    log "Google Play IPv4 规则已添加 (pref ${PREF_PLAY_FIX} -> ${vpn_tbl}, ${count} UID)"
 }
 
 apply_bypass_cn_rules() {
@@ -268,18 +310,18 @@ apply_bypass_cn_rules() {
     local direct_tbl="$2"
 
     # 1. 配置本地回环路由表 100 及高比特 fwmark 策略路由
-    ip route replace local 0.0.0.0/0 dev lo table "$TABLE_TPROXY" 2>/dev/null
-    ip rule add pref "$PREF_TPROXY" fwmark "$MARK_TPROXY" lookup "$TABLE_TPROXY" 2>/dev/null
-    ip rule add pref "$PREF_DIRECT_MARK" fwmark "$MARK_DIRECT" lookup "$direct_tbl" 2>/dev/null
-    ip rule add pref "$PREF_PROXY_MARK" fwmark "$MARK_PROXY" lookup "$vpn_tbl" 2>/dev/null
+    add_owned -4 route local 0.0.0.0/0 dev lo table "$TABLE_TPROXY" 2>/dev/null
+    add_owned -4 rule pref "$PREF_TPROXY" fwmark "$MARK_TPROXY" lookup "$TABLE_TPROXY" 2>/dev/null
+    add_owned -4 rule pref "$PREF_DIRECT_MARK" fwmark "$MARK_DIRECT" lookup "$direct_tbl" 2>/dev/null
+    add_owned -4 rule pref "$PREF_PROXY_MARK" fwmark "$MARK_PROXY" lookup "$vpn_tbl" 2>/dev/null
 
     local has_v6=0
     if command -v ip6tables >/dev/null 2>&1 && ip -6 route show table "$vpn_tbl" 2>/dev/null | grep -q "default"; then
         has_v6=1
-        ip -6 route replace local ::/0 dev lo table "$TABLE_TPROXY" 2>/dev/null
-        ip -6 rule add pref "$PREF_TPROXY" fwmark "$MARK_TPROXY" lookup "$TABLE_TPROXY" 2>/dev/null
-        ip -6 rule add pref "$PREF_DIRECT_MARK" fwmark "$MARK_DIRECT" lookup "$direct_tbl" 2>/dev/null
-        ip -6 rule add pref "$PREF_PROXY_MARK" fwmark "$MARK_PROXY" lookup "$vpn_tbl" 2>/dev/null
+        add_owned -6 route local ::/0 dev lo table "$TABLE_TPROXY" 2>/dev/null
+        add_owned -6 rule pref "$PREF_TPROXY" fwmark "$MARK_TPROXY" lookup "$TABLE_TPROXY" 2>/dev/null
+        add_owned -6 rule pref "$PREF_DIRECT_MARK" fwmark "$MARK_DIRECT" lookup "$direct_tbl" 2>/dev/null
+        add_owned -6 rule pref "$PREF_PROXY_MARK" fwmark "$MARK_PROXY" lookup "$vpn_tbl" 2>/dev/null
     fi
 
     local cf_uids play_uids uid
@@ -408,8 +450,17 @@ apply_rules_internal() {
     load_conf
 
     local vpn_tbl direct_tbl sig old_sig core_alive
-    vpn_tbl="$(get_vpn_table)"
-    direct_tbl="$(get_direct_table)"
+    vpn_tbl=""
+    [ "$ENABLED" = 1 ] && vpn_tbl="$(get_vpn_table)"
+    if [ -z "$vpn_tbl" ]; then
+        if [ -f "$STATE_FILE" ] || [ -f "$RULES" ] || [ -f "$CORE_PID_FILE" ]; then
+            cleanup
+            log "已撤销分流，等待 Cloudflare One 连接或启用"
+        fi
+        return 0
+    fi
+
+    direct_tbl="$(table_id "$(get_direct_table)")"
     core_alive="0"
     is_core_running && core_alive="1"
 
@@ -426,22 +477,11 @@ apply_rules_internal() {
         return 0
     fi
 
-    clear_iptables
-    clear_ip_rules
-    stop_core
-    echo "$sig" > "$STATE_FILE"
+    cleanup
+    echo "$sig" > "$STATE_FILE" || return 1
+    [ "$(get_vpn_table)" = "$vpn_tbl" ] || { cleanup; return 1; }
 
-    if [ "$ENABLED" != "1" ]; then
-        log "服务已停用，已清理所有路由与 TPROXY 规则"
-        return 0
-    fi
-
-    if [ -z "$vpn_tbl" ]; then
-        log "未检测到活跃的 ${VPN_IFACE}，已保持清理状态"
-        return 0
-    fi
-
-    # 始终先应用 Google Play Store 修复（不动）
+    # 只有确认当前 VPN 为 Cloudflare One 后才能接管 Play。
     apply_play_store_fix "$vpn_tbl"
 
     if [ "$MODE" = "global" ]; then
@@ -456,14 +496,20 @@ apply_rules_internal() {
 
     # 启动 Go TPROXY + Split DNS 核心；只有确认存活后才下发 iptables 拦截规则
     if start_core; then
+        [ "$(get_vpn_table)" = "$vpn_tbl" ] || { cleanup; return 1; }
         apply_bypass_cn_rules "$vpn_tbl" "$direct_tbl"
     fi
 }
 
+cleanup() {
+    clear_iptables
+    clear_ip_rules
+    stop_core
+    rm -f "$STATE_FILE"
+}
+
 apply_once() {
-    acquire_lock || return 1
-    apply_rules_internal "$1"
-    release_lock
+    with_lock apply_rules_internal "$1"
 }
 
 update_geo_files() {
@@ -500,7 +546,7 @@ update_geo_files() {
 
     rm -f "$tmp_ip" "$tmp_site"
     if [ "$dl_ok" = "1" ]; then
-        apply_once "force"
+        apply_once "force" || return 1
         echo "OK"
         return 0
     else
@@ -511,33 +557,50 @@ update_geo_files() {
 }
 
 stop_daemon() {
-    if [ -f "$PID_FILE" ]; then
-        local pid
-        pid="$(cat "$PID_FILE" 2>/dev/null)"
-        [ -n "$pid" ] && kill "$pid" 2>/dev/null
-        rm -f "$PID_FILE"
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null)"
+    if daemon_alive "$pid"; then
+        kill "$pid" 2>/dev/null
     fi
-    acquire_lock
-    clear_iptables
-    clear_ip_rules
-    stop_core
-    rm -f "$STATE_FILE"
-    log "守护进程已停止并清理所有规则"
-    release_lock
+    rm -f "$PID_FILE"
+    cleanup
+    log "守护进程已停止并清理模块规则"
+}
+
+register_daemon() {
+    local old_pid
+    old_pid="$(cat "$PID_FILE" 2>/dev/null)"
+    if daemon_alive "$old_pid"; then
+        log "守护进程已在运行 (PID=$old_pid)"
+        return 1
+    fi
+    echo "$$" > "$PID_FILE" || return 1
+    # The v0.2.0 mkdir lock is obsolete. Only remove an empty directory.
+    rmdir "$DATA_DIR/.lock" 2>/dev/null || :
+    log "WARP Split v0.2.1 守护进程已启动 (PID=$$)"
+    cleanup
+    for file in "$DATA_DIR"/owned.rules.*; do
+        [ -f "$file" ] && [ "$file" != "$RULES" ] && rm -f "$file"
+    done
+    return 0
+}
+
+daemon_exit() {
+    [ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] || return 0
+    rm -f "$PID_FILE"
+    cleanup
+}
+
+daemon_tick() {
+    [ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] || exit 0
+    apply_rules_internal auto
 }
 
 run_daemon() {
-    if [ -f "$PID_FILE" ]; then
-        local old_pid
-        old_pid="$(cat "$PID_FILE" 2>/dev/null)"
-        [ -n "$old_pid" ] && kill "$old_pid" 2>/dev/null
-    fi
-    echo "$$" > "$PID_FILE"
-    log "WARP Split v0.2.0 守护进程已启动 (PID=$$)"
-
-    rm -f "$STATE_FILE"
+    with_lock register_daemon || return 1
+    trap 'with_lock daemon_exit; exit 0' INT TERM
     while true; do
-        apply_once "auto"
+        with_lock daemon_tick || :
         load_conf
         sleep "${POLL_INTERVAL:-3}"
     done
@@ -548,11 +611,11 @@ print_status() {
     local pid alive core_alive vpn_tbl direct_tbl api_json
     pid="$(cat "$PID_FILE" 2>/dev/null)"
     alive="stopped"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive="running"
+    daemon_alive "$pid" && alive="running"
     core_alive="stopped"
     is_core_running && core_alive="running"
     vpn_tbl="$(get_vpn_table)"
-    direct_tbl="$(get_direct_table)"
+    direct_tbl="$(table_id "$(get_direct_table)")"
 
     api_json="{}"
     if [ "$core_alive" = "running" ] && command -v curl >/dev/null 2>&1; then
@@ -588,16 +651,9 @@ case "$1" in
     daemon) run_daemon ;;
     reload|apply) apply_once "force" ;;
     update-geo) update_geo_files ;;
-    clear)
-        acquire_lock
-        clear_iptables
-        clear_ip_rules
-        stop_core
-        rm -f "$STATE_FILE"
-        log "已执行手动紧急清理所有规则"
-        release_lock
-        ;;
-    stop) stop_daemon ;;
+    clear) with_lock cleanup ;;
+    stop) with_lock stop_daemon ;;
+
     status) print_status ;;
     *)
         echo "Usage: $0 {daemon|reload|update-geo|clear|stop|status}"
