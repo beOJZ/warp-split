@@ -11,6 +11,7 @@ import (
 )
 
 type udpSession struct {
+	action    router.Action
 	upstream  net.Conn
 	replyConn *net.UDPConn
 	lastSeen  int64
@@ -130,7 +131,7 @@ func (s *UDPServer) forwardPacket(clientAddr, origDst *net.UDPAddr, payload []by
 			return
 		}
 
-		sess = &udpSession{
+		sess = &udpSession{action: dec.Action,
 			upstream:  up,
 			replyConn: rep,
 			lastSeen:  now,
@@ -148,7 +149,8 @@ func (s *UDPServer) forwardPacket(clientAddr, origDst *net.UDPAddr, payload []by
 		s.mu.Unlock()
 	}
 
-	_, _ = sess.upstream.Write(payload)
+	n, _ := sess.upstream.Write(payload)
+	s.router.RecordBytes(sess.action, n)
 }
 
 func (s *UDPServer) readUpstream(key string, sess *udpSession) {
@@ -163,7 +165,9 @@ func (s *UDPServer) readUpstream(key string, sess *udpSession) {
 		s.mu.Lock()
 		sess.lastSeen = time.Now().Unix()
 		s.mu.Unlock()
-		if _, err := sess.replyConn.Write(buf[:n]); err != nil {
+		written, err := sess.replyConn.Write(buf[:n])
+		s.router.RecordBytes(sess.action, written)
+		if err != nil {
 			s.deleteSession(key, sess)
 			return
 		}

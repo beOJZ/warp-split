@@ -133,6 +133,18 @@ grep -q '9901 fwmark .* lookup 1017' "$RULES" || fail 'first SIM'
 active=102
 apply_once auto
 grep -q '9901 fwmark .* lookup 1024' "$RULES" || fail 'wifi recovery'
+configure_core() { echo "config $1" >> "$TRACE"; }
+before=$(grep -c core-start "$TRACE")
+CUSTOM_DIRECT_DOMAINS=example.org
+apply_once auto || fail 'domain reload'
+CN_DNS=119.29.29.29:53
+apply_once auto || fail 'dns reload'
+ACCESS_LOG=0
+apply_once auto || fail 'privacy reload'
+apply_once auto
+[ "$(grep -c 'config configure' "$TRACE")" = 3 ] || fail 'reload dispatch'
+[ "$(grep -c core-start "$TRACE")" = "$before" ] || fail 'restarted on config'
+echo "PASS hot configuration changes without core restart"
 active=333
 apply_once auto
 if grep -q '9901 fwmark' "$RULES"; then fail 'unknown active net'; fi

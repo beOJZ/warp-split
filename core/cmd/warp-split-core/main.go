@@ -1,14 +1,13 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
-	"net/http"
+
 	"os"
 	"os/signal"
-	"strings"
+
 	"syscall"
 	"time"
 
@@ -28,7 +27,9 @@ func main() {
 	mode := flag.String("mode", "bypass_cn", "routing mode: bypass_cn or global")
 	tproxyPort := flag.String("tproxy-port", "7894", "TPROXY listen port")
 	dnsPort := flag.String("dns-port", "1053", "Split DNS listen port")
-	apiAddr := flag.String("api-addr", "127.0.0.1:17895", "Local status HTTP API address")
+	socket := flag.String("socket", "/data/adb/warp_split/run/core.sock", "private management socket")
+	ctl := flag.String("ctl", "", "management command")
+	logging := flag.Bool("logging", true, "retain recent connection records")
 	geoipPath := flag.String("geoip", "/data/adb/warp_split/data/geoip.dat", "Path to geoip.dat")
 	geositePath := flag.String("geosite", "/data/adb/warp_split/data/geosite.dat", "Path to geosite.dat")
 	cnDNS := flag.String("cn-dns", "223.5.5.5:53,119.29.29.29:53", "Comma-separated CN DNS upstreams")
@@ -46,6 +47,13 @@ func main() {
 			log.Fatal("invalid geo-action")
 		}
 		if err := syncGeo(*dir, *action == "update", fetch, validateDB); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	config := policy{*cnDNS, *proxyDNS, *customDirect, *customProxy, *logging}
+	if *ctl != "" {
+		if err := call(*socket, request{*ctl, config}); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -69,19 +77,13 @@ func main() {
 		log.Printf("Loaded geosite.dat: %d CN/private domain rules", geoSiteMatcher.Count())
 	}
 
-	rt := router.New(
-		*mode,
-		geoIPMatcher,
-		geoSiteMatcher,
-		router.SplitRuleList(*customDirect),
-		router.SplitRuleList(*customProxy),
-	)
-
+	rt := router.New(*mode, geoIPMatcher, geoSiteMatcher, nil, nil)
+	if err := config.apply(rt); err != nil {
+		log.Fatal(err)
+	}
 	dnsSrv := dns.NewServer(dns.Config{
-		ListenV4:        "127.0.0.1:" + *dnsPort,
-		ListenV6:        "[::1]:" + *dnsPort,
-		DirectUpstreams: parseDNSList(*cnDNS),
-		ProxyUpstreams:  parseDNSList(*proxyDNS),
+		ListenV4: "127.0.0.1:" + *dnsPort,
+		ListenV6: "[::1]:" + *dnsPort,
 	}, rt)
 	if err := dnsSrv.Start(); err != nil {
 		log.Fatalf("FATAL: failed to start Split DNS server: %v", err)
@@ -100,43 +102,16 @@ func main() {
 	}
 	defer udpSrv.Close()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(rt.GetStats())
-	})
-	apiSrv := &http.Server{
-		Addr:              *apiAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 3 * time.Second,
+	mgr := &manager{rt: rt, ipPath: *geoipPath, sitePath: *geositePath, started: time.Now()}
+	listener, err := mgr.listen(*socket)
+	if err != nil {
+		log.Fatal(err)
 	}
-	go func() {
-		if err := apiSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("WARN: status API stopped: %v", err)
-		}
-	}()
-	defer apiSrv.Close()
-
-	log.Printf("WARP Split Core ready (API=%s)", *apiAddr)
+	defer listener.Close()
+	log.Printf("WARP Split Core ready (UDS=%s)", *socket)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	log.Printf("WARP Split Core shutting down...")
-}
-
-func parseDNSList(raw string) []string {
-	parts := strings.Split(raw, ",")
-	var out []string
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		if !strings.Contains(p, ":") {
-			p = p + ":53"
-		}
-		out = append(out, p)
-	}
-	return out
 }

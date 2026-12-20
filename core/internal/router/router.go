@@ -18,9 +18,10 @@ const (
 )
 
 type Decision struct {
-	Action Action
-	Reason string
-	Domain string
+	generation uint64
+	Action     Action
+	Reason     string
+	Domain     string
 }
 
 type dnsCacheEntry struct {
@@ -40,6 +41,11 @@ type LogEntry struct {
 }
 
 type Stats struct {
+	DirectBytes uint64 `json:"direct_bytes"`
+	ProxyBytes  uint64 `json:"proxy_bytes"`
+	Logging     bool   `json:"logging"`
+	Generation  uint64 `json:"generation"`
+
 	Mode          string     `json:"mode"`
 	GeoIPCount    int        `json:"geoip_count"`
 	GeoSiteCount  int        `json:"geosite_count"`
@@ -52,6 +58,12 @@ type Stats struct {
 }
 
 type Router struct {
+	directBytes, proxyBytes atomic.Uint64
+	logging                 bool
+	// Generation and upstreams share the policy lock.
+	generation          uint64
+	directDNS, proxyDNS []string
+
 	mu           sync.RWMutex
 	mode         string // "bypass_cn" or "global"
 	geoIP        *geo.GeoIPMatcher
@@ -83,7 +95,7 @@ func New(mode string, geoIP *geo.GeoIPMatcher, geoSite *geo.GeoSiteMatcher, cust
 	if mode != "global" {
 		mode = "bypass_cn"
 	}
-	return &Router{
+	return &Router{logging: true,
 		mode:         mode,
 		geoIP:        geoIP,
 		geoSite:      geoSite,
@@ -96,10 +108,23 @@ func New(mode string, geoIP *geo.GeoIPMatcher, geoSite *geo.GeoSiteMatcher, cust
 
 // DecideDomain determines whether a domain should be resolved/routed via Direct or Zero Trust.
 func (r *Router) DecideDomain(domain string) Decision {
-	d := geo.NormalizeDomain(domain)
+	dec, _ := r.Resolve(domain)
+	return dec
+}
+
+// Resolve snapshots both the decision and its immutable upstream slice.
+func (r *Router) Resolve(domain string) (Decision, []string) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-
+	dec := r.decideDomain(domain)
+	dec.generation = r.generation
+	if dec.Action == ActionDirect {
+		return dec, r.directDNS
+	}
+	return dec, r.proxyDNS
+}
+func (r *Router) decideDomain(domain string) Decision {
+	d := geo.NormalizeDomain(domain)
 	if r.mode == "global" {
 		if r.customDirect.Match(d) {
 			return Decision{Action: ActionDirect, Reason: "custom-direct", Domain: d}
@@ -127,12 +152,12 @@ func (r *Router) DecideTraffic(dstIP netip.Addr, sniffedDomain string) Decision 
 	}
 
 	r.mu.RLock()
+	defer r.mu.RUnlock()
 	mode := r.mode
 	geoIP := r.geoIP
 	geoSite := r.geoSite
 	customDirect := r.customDirect
 	customProxy := r.customProxy
-	r.mu.RUnlock()
 
 	if mode == "global" {
 		return Decision{Action: ActionProxy, Reason: "global", Domain: sniffedDomain}
@@ -171,6 +196,11 @@ func (r *Router) DecideTraffic(dstIP netip.Addr, sniffedDomain string) Decision 
 }
 
 func (r *Router) RecordDNS(ips []netip.Addr, dec Decision) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if dec.generation != r.generation {
+		return
+	}
 	if dec.Action == ActionDirect {
 		r.dnsDirectHits.Add(1)
 	} else {
@@ -222,6 +252,11 @@ func (r *Router) RecordConn(proto, target string, dec Decision) {
 	} else {
 		r.proxyConns.Add(1)
 	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	if !r.logging {
+		return
+	}
 	entry := LogEntry{
 		Time:   time.Now().Format("15:04:05"),
 		Proto:  proto,
@@ -230,19 +265,18 @@ func (r *Router) RecordConn(proto, target string, dec Decision) {
 		Action: dec.Action,
 		Reason: dec.Reason,
 	}
-	r.logMu.Lock()
 	if len(r.recentLogs) >= 40 {
 		copy(r.recentLogs, r.recentLogs[1:])
 		r.recentLogs[len(r.recentLogs)-1] = entry
 	} else {
 		r.recentLogs = append(r.recentLogs, entry)
 	}
-	r.logMu.Unlock()
 }
 
-func (r *Router) GetStats() Stats {
+func (r *Router) GetStats(detail bool) Stats {
 	r.mu.RLock()
 	mode := r.mode
+	generation := r.generation
 	gip := r.geoIP.Count()
 	gs := r.geoSite.Count()
 	r.mu.RUnlock()
@@ -252,8 +286,11 @@ func (r *Router) GetStats() Stats {
 	r.cacheMu.RUnlock()
 
 	r.logMu.Lock()
-	logsCopy := make([]LogEntry, len(r.recentLogs))
-	copy(logsCopy, r.recentLogs)
+	logging := r.logging
+	var logsCopy []LogEntry
+	if detail && logging {
+		logsCopy = append(logsCopy, r.recentLogs...)
+	}
 	r.logMu.Unlock()
 
 	// Reverse logs so newest is first
@@ -261,7 +298,7 @@ func (r *Router) GetStats() Stats {
 		logsCopy[i], logsCopy[j] = logsCopy[j], logsCopy[i]
 	}
 
-	return Stats{
+	return Stats{DirectBytes: r.directBytes.Load(), ProxyBytes: r.proxyBytes.Load(), Logging: logging, Generation: generation,
 		Mode:          mode,
 		GeoIPCount:    gip,
 		GeoSiteCount:  gs,
@@ -286,4 +323,56 @@ func SplitRuleList(raw string) []string {
 		}
 	}
 	return out
+}
+
+func (r *Router) RecordBytes(a Action, n int) {
+	if n <= 0 {
+		return
+	}
+	if a == ActionDirect {
+		r.directBytes.Add(uint64(n))
+	} else {
+		r.proxyBytes.Add(uint64(n))
+	}
+}
+func (r *Router) ResetStats() {
+	r.directBytes.Store(0)
+	r.proxyBytes.Store(0)
+	r.directConns.Store(0)
+	r.proxyConns.Store(0)
+	r.dnsDirectHits.Store(0)
+	r.dnsProxyHits.Store(0)
+}
+func (r *Router) SetLogging(on bool) {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	r.logging = on
+	if !on {
+		r.recentLogs = nil
+	}
+}
+func (r *Router) ClearLogs() { r.logMu.Lock(); r.recentLogs = nil; r.logMu.Unlock() }
+func (r *Router) invalidate() {
+	r.generation++
+	r.cacheMu.Lock()
+	clear(r.dnsCache)
+	r.cacheMu.Unlock()
+}
+func (r *Router) ClearCache() { r.mu.Lock(); r.invalidate(); r.mu.Unlock() }
+func (r *Router) ReplaceGeo(ip *geo.GeoIPMatcher, site *geo.GeoSiteMatcher) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.geoIP = ip
+	r.geoSite = site
+	r.invalidate()
+}
+func (r *Router) Configure(direct, proxy []string, cd, cp *geo.GeoSiteMatcher, logging bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.directDNS = direct
+	r.proxyDNS = proxy
+	r.customDirect = cd
+	r.customProxy = cp
+	r.SetLogging(logging)
+	r.invalidate()
 }

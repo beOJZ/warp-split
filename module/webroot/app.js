@@ -73,8 +73,58 @@ function label(tag,str,cls){
 const fields=['CN_DNS','PROXY_DNS','CUSTOM_DIRECT_DOMAINS','CUSTOM_PROXY_DOMAINS'];
 fields.forEach(k=>$(k).oninput=()=>editing=true);
 const modes=[...document.querySelectorAll('[data-mode]')];
+let sample=null,lastFull=0,sampling=false,revision=0;
+function volume(n){
+ let u=0;
+ while(n>=1024&&u<4){n/=1024;u++}
+ return n.toFixed(n>=100||!u?0:1)+' '+['B','KB','MB','GB','TB'][u];
+}
+function telemetry(){
+ const live=kv.CORE==='running'&&!!stats.pid,now=performance.now();
+ const elapsed=sample?(now-sample.at)/1000:0;
+ const same=live&&sample?.pid===stats.pid&&elapsed>=.4&&elapsed<8;
+ for(const kind of ['direct','proxy']){
+  const n=stats[kind+'_bytes'],old=sample?.[kind+'_bytes'];
+  text(kind+'Rate',same&&n>=old?volume((n-old)/elapsed)+'/s':'—');
+  text(kind+'Total',live?'累计 '+volume(n):kv.CORE==='running'?'状态不可用':'核心待机');
+ }
+ if(!live||!sample||sample.pid!==stats.pid||elapsed>=.4)sample=live?{pid:stats.pid,at:now,direct_bytes:stats.direct_bytes,proxy_bytes:stats.proxy_bytes}:null;
+ const t=stats.uptime||0;
+ text('uptime',live?[Math.floor(t/3600),Math.floor(t/60)%60,t%60].map(x=>String(x).padStart(2,'0')).join(':'):'—');
+ text('memory',live&&stats.rss?volume(stats.rss):'—');
+ text('cacheSize',live?count(stats.cache_size)+' 条':'—');
+ for(const id of ['flush','resetStats','erase'])$(id).disabled=!live||writing;
+ $('logging').checked=live?stats.logging!==false:kv.ACCESS_LOG!=='0';
+ $('logging').disabled=writing||!kv.MODE;
+}
+async function tick(){
+ if(document.hidden||loading||writing||sampling)return;
+ if(!['home','log'].includes(page))return;
+ if(Date.now()-lastFull>9500)return refresh();
+ if(kv.CORE!=='running'||(page==='log'&&kv.ACCESS_LOG==='0'))return;
+ sampling=true;
+ const token=lastFull,requested=page,epoch=revision;
+ try{
+  const next=JSON.parse(await run(requested==='log'?'records':'sample'));
+  if(document.hidden||page!==requested||writing||loading||lastFull!==token||epoch!==revision)return;
+  if(!next.pid||next.pid!==stats.pid)return refresh();
+  stats=next;render();
+ }catch{sample=null;await refresh()}finally{sampling=false}
+}
+async function maintain(op,msg){
+ if(writing)return;
+ revision++;writing=true;controls();
+ try{await run(op);if(op==='reset-stats')sample=null;if(op==='reload-geo')await pollGeo();toast(msg)}
+ catch(e){toast(e.message)}
+ finally{writing=false;controls();await refresh()}
+}
+$('flush').onclick=()=>maintain('clear-cache','DNS 映射已清空');
+$('erase').onclick=()=>maintain('clear-logs','访问记录已清空');
+$('resetStats').onclick=()=>maintain('reset-stats','流量与命中统计已重置');
+$('logging').onchange=()=>save({ACCESS_LOG:$('logging').checked?'1':'0'});
+$('reloadGeo').onclick=()=>maintain('reload-geo','本地规则已重新加载');
 function controls(){
- for(const e of [...modes,$('toggle'),$('save'),$('clear')])e.disabled=writing||!kv.MODE;
+ for(const e of [...modes,$('logging'),$('toggle'),$('save'),$('clear')])e.disabled=writing||!kv.MODE;
 }
 function render(){
  const enabled=kv.ENABLED==='1',connected=kv.VPN_TABLE&&kv.VPN_TABLE!=='disconnected',global=kv.MODE==='global';
@@ -85,17 +135,23 @@ function render(){
  text('detail',active?(global?'使用官方隧道':'大陆直连 · 其他走隧道'):!enabled?'已停止接管流量':!connected?'连接 Cloudflare One 后自动生效':!physical?'出口切换中，暂停直连':'请查看守护进程日志');
  $('toggle').setAttribute('aria-checked',String(enabled));
  modes.forEach(e=>e.setAttribute('aria-pressed',String(kv.MODE===e.dataset.mode)));
- text('version',kv.VERSION||'v0.3.1');
+ text('version',kv.VERSION||'v0.4.0');
  $('iface').parentElement.querySelector('i').innerHTML=icon(/^rmnet|^ccmni/.test(kv.DIRECT_IFACE)?'cell':'wifi');
  text('iface',kv.DIRECT_IFACE||'—');text('direct',physical?'路由表 '+kv.DIRECT_TABLE:'未识别默认网络');
- text('tun',connected?'tun0':'—');text('vpn',connected?'路由表 '+kv.VPN_TABLE:'未接管');
+ const mobile=/^(rmnet|ccmni|pdp|wwan)/.test(kv.DIRECT_IFACE);
+ text('linkType',!physical?'等待网络':/^wlan/.test(kv.DIRECT_IFACE)?'Wi-Fi':mobile?(kv.RADIO||'移动数据'):'有线网络');
+ text('simName',kv.SIM_SLOT?'默认 SIM '+kv.SIM_SLOT+' · '+(kv.CARRIER||'未知运营商'):'默认数据卡未知');
+ text('tun',connected?(kv.VPN_IFACE||'tun0'):'—');text('vpn',connected?'路由表 '+kv.VPN_TABLE:'未接管');
  const d=stats.direct_conns||0,p=stats.proxy_conns||0;
  text('dc',count(d));text('pc',count(p));text('dnsNum',count(stats.dns_direct_hits)+' / '+count(stats.dns_proxy_hits));
  $('bar').classList.toggle('empty',!(d+p));$('bar').firstElementChild.style.width=(100*d/(d+p||1))+'%';
  text('foot',(kv.CORE==='running'?'核心 '+(kv.CORE_VERSION||'运行中'):'核心待机')+'  ·  '+(kv.DAEMON==='running'?'守护进程运行中':'守护进程未运行')+'  ·  '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));
  if(!editing)fields.forEach(k=>{if(document.activeElement!==$(k))$(k).value=kv[k]||''});
- controls();
+ controls();telemetry();
  const box=$('traffic');box.replaceChildren();
+ if(stats.logging===false||kv.ACCESS_LOG==='0'){box.textContent='访问记录已关闭';return}
+ if(page!=='log')return;
+ if(kv.CORE==='running'&&!stats.pid){box.textContent='暂时无法连接核心管理接口';return}
  for(const row of (stats.recent_logs||[]).slice(0,20)){
   const item=label('div','','logItem'),line=label('div','','line'),direct=row.action==='DIRECT';
   line.append(label('strong',row.domain||row.target),label('span',direct?'直连':'隧道',direct?'tag ok':'tag new'));
@@ -108,12 +164,16 @@ async function refresh(manual=false){
  if(loading||writing)return;
  loading=true;
  try{
-  const [head,tail='']=(await run('status')).split('---CORE_JSON---\n');
+  const requested=page,epoch=revision;
+  const [head,tail='']=(await run(page==='log'?'status':'summary')).split('---CORE_JSON---\n');
   const [json,rest='']=tail.split('---RULES_V4---\n'),[rules,logs='']=rest.split('---LOGS---\n');
   const next={};for(const line of head.split('\n')){const i=line.indexOf('=');if(i>0)next[line.slice(0,i)]=line.slice(i+1).trim()}
   if(!next.MODE)throw Error('未能读取模块状态');
   if(writing)return;
-  kv=next;try{stats=JSON.parse(json||'{}')}catch{stats={}}
+  if(document.hidden)return;
+  if(requested!==page||epoch!==revision){setTimeout(()=>refresh(),0);return}
+  lastFull=Date.now();kv=next;try{stats=JSON.parse(json||'{}')}catch{stats={}}
+  if(page==='db'&&progressState.Files&&!job)renderDB(progressState,geoBusy);
   text('rules',rules.trim()||'暂无策略');text('daemonLogs',logs.trim()||'暂无日志');render();
   if(manual)toast('状态已刷新');
  }catch(e){if(!kv.MODE){text('health','无法读取状态');text('detail',e.message)}if(manual)toast(e.message)}
@@ -121,16 +181,22 @@ async function refresh(manual=false){
 }
 async function save(changes){
  if(writing||!kv.MODE)return;
- writing=true;controls();
+ revision++;writing=true;controls();
  try{
   // Values are validated against a restricted alphabet, never interpolated from logs.
   const edits=Object.entries(changes).map(([key,value])=>{
-   if(![...fields,'MODE','ENABLED'].includes(key)||!/^[a-zA-Z0-9.,:_\[\] -]*$/.test(value))throw Error('配置含不支持的字符');
+   if(![...fields,'MODE','ENABLED','ACCESS_LOG'].includes(key)||!/^[a-zA-Z0-9.,:_\[\] -]*$/.test(value))throw Error('配置含不支持的字符');
    return "-e 's|^"+key+"=.*|"+key+'="'+value+'"|' + "'";
   });
-  await exec('set -e; umask 077; f='+conf+'; t=$(mktemp "$f.XXXXXX"); sed '+edits.join(' ')+' "$f" > "$t"; mv "$t" "$f"; /system/bin/sh '+script+' reload');
+  if(Object.values(changes).some(v=>v.length>8192))throw Error('单项配置不能超过 8192 个字符');
+  if(changes.CN_DNS){
+   const c=changes;
+   await exec("/data/adb/modules/warp_split/bin/warp-split-core -ctl validate -cn-dns '"+c.CN_DNS+"' -proxy-dns '"+c.PROXY_DNS+"' -custom-direct '"+c.CUSTOM_DIRECT_DOMAINS+"' -custom-proxy '"+c.CUSTOM_PROXY_DOMAINS+"'");
+  }
+  const add=changes.ACCESS_LOG===undefined?'':"grep -q '^ACCESS_LOG=' \"$t\" || printf '\\nACCESS_LOG="+changes.ACCESS_LOG+"\\n' >> \"$t\"; ";
+  await exec('set -e; umask 077; f='+conf+'; t=$(mktemp "$f.XXXXXX"); sed '+edits.join(' ')+' "$f" > "$t"; '+add+'mv "$t" "$f"; /system/bin/sh '+script+' reload');
   if(changes.CN_DNS)editing=false;
-  toast('配置已应用');
+  toast(changes.ACCESS_LOG==='0'?'已关闭记录并清除历史':kv.CORE!=='running'&&changes.CN_DNS?'已保存，下次启动核心时生效':'配置已应用');
  }catch(e){toast(e.message)}
  finally{writing=false;controls();await refresh()}
 }
@@ -196,6 +262,7 @@ async function pollGeo(){
   }
   if(!busy&&warning)p.Message=warning;
   if(busy&&!p.Files)p.Files=progressState.Files;
+  $('reloadGeo').hidden=!warning||kv.CORE!=='running';
   progressState=p;geoBusy=busy;renderDB(p,busy);
   if(!busy&&job){
    const action=job.action;job=null;
@@ -222,7 +289,7 @@ for(const button of document.querySelectorAll('nav button')){
   for(const s of document.querySelectorAll('main>section'))s.hidden=s.id!==page;
   document.querySelector('nav [aria-current]')?.removeAttribute('aria-current');
   button.setAttribute('aria-current','page');
-  window.scrollTo(0,0);
+  window.scrollTo(0,0);sample=null;if(page!=='log'){$('traffic').replaceChildren();delete stats.recent_logs}refresh();
   if(page==='db'){
    await pollGeo();
    if(!checkedOnce&&!geoBusy&&(!progressState.Checked||Date.now()-Date.parse(progressState.Checked)>21600000))startGeo('auto');
@@ -231,6 +298,6 @@ for(const button of document.querySelectorAll('nav button')){
  };
 }
 setInterval(()=>{if(!document.hidden&&(job||geoBusy))pollGeo()},500);
-setInterval(()=>{if(!document.hidden&&page!=='prefs')refresh()},5000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh();if(page==='db'||job)pollGeo()}});
+setInterval(tick,2000);
+document.addEventListener('visibilitychange',()=>{sample=null;if(document.hidden){$('traffic').replaceChildren();delete stats.recent_logs}else{refresh();if(page==='db'||job)pollGeo()}});
 refresh();

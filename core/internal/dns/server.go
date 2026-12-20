@@ -16,10 +16,8 @@ import (
 )
 
 type Config struct {
-	ListenV4         string
-	ListenV6         string
-	DirectUpstreams  []string
-	ProxyUpstreams   []string
+	ListenV4 string
+	ListenV6 string
 }
 
 type Server struct {
@@ -32,12 +30,6 @@ type Server struct {
 }
 
 func NewServer(cfg Config, r *router.Router) *Server {
-	if len(cfg.DirectUpstreams) == 0 {
-		cfg.DirectUpstreams = []string{"223.5.5.5:53", "119.29.29.29:53"}
-	}
-	if len(cfg.ProxyUpstreams) == 0 {
-		cfg.ProxyUpstreams = []string{"1.1.1.1:53", "8.8.8.8:53"}
-	}
 	return &Server{cfg: cfg, router: r}
 }
 
@@ -149,15 +141,11 @@ func (s *Server) handleTCPConn(conn net.Conn) {
 
 func (s *Server) handleQuery(req []byte, useTCP bool) ([]byte, error) {
 	domain, _ := ParseQueryDomain(req)
-	dec := s.router.DecideDomain(domain)
-
-	upstreams := s.cfg.ProxyUpstreams
+	dec, upstreams := s.router.Resolve(domain)
 	mark := tproxy.MarkProxy
 	if dec.Action == router.ActionDirect {
-		upstreams = s.cfg.DirectUpstreams
 		mark = tproxy.MarkDirect
 	}
-
 	var resp []byte
 	var lastErr error
 	for _, up := range upstreams {

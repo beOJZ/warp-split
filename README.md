@@ -1,10 +1,20 @@
-# WARP Split for Cloudflare One (v0.3.1)
+# WARP Split for Cloudflare One (v0.4.0)
 
 在保留官方 **Cloudflare One (Zero Trust / MASQUE)** 客户端的前提下，通过 KernelSU + Linux `TPROXY` + 零依赖 Go 分流引擎实现 **GeoIP / GeoSite 域名与 IP 透明分流**及**国内外分流 DNS**，同时保留 Google Play 商店原生隧道修复。
 
 WebUI 采用 Material 3 Expressive 风格，支持 KernelSU 边到边显示、横竖屏安全区、系统动态强调色和减少动画。管理器未提供边到边接口时保留原生边距，系统颜色不可用时使用内置配色。
 
-## v0.3.1 启用条件
+## v0.4.0 管理与统计
+
+- 通过 KernelSU 覆盖安装后重启。WebUI、Shell 和核心需要一起升级。原有分流设置与规则库会保留。
+- 管理通道仅使用 /data/adb/warp_split/run/core.sock（目录 0700，套接字 0600）。WebUI 经 ksu.exec 调用模块脚本和 Go 客户端。没有管理用 TCP 监听或 HTTP 回退。DNS 与 TPROXY 仍需各自的监听端口。
+- 在“绕过中国大陆”模式下，修改 DNS、自定义域名、访问记录设置或更新 Geo 数据库，无须重启核心。新策略作用于新连接，既有 TCP 连接与 UDP 会话按原路径结束。热加载失败保留内存中的旧规则。切换模式、物理出口或 VPN 仍由守护进程重新配置系统路由。
+- 访问记录默认开启，仅在内存中保留最近 40 条，记录页显示最近 20 条。关闭后立即清除记录，仍保留分流需要的 DNS 映射，可在概览单独清空。重置统计不影响当前连接、缓存和历史记录。
+- 在概览页每两秒采样已成功转发的 TCP 和 UDP 双向负载字节。速率和累计值只覆盖核心经手的连接，不含系统直连、DNS 查询、隧道封装、原生 Play 路由及全局模式流量。内存为进程 RSS。重启核心后累计值重新开始。
+- 页面隐藏时停止定时查询。只有记录页请求详细访问记录。默认 SIM 卡通过订阅与卡槽映射识别，运营商及网络制式取自系统属性，系统未提供时显示未知。Wi-Fi 下仍可查看默认数据卡。
+- Root 诊断命令可使用 sh /data/adb/modules/warp_split/bin/warp-split.sh，参数可选 summary、status、sample、records、clear-cache、clear-logs、reset-stats 和 reload-geo。status 与 records 含访问明细，分享前请脱敏。
+
+## v0.4.0 启用条件
 
 仅当 Android 报告唯一已连接的 VPN 为官方 Cloudflare One（com.cloudflare.cloudflareoneagent），且包名、所有者 UID、接口和默认路由都匹配时，才启用分流和商店修复。其他 VPN 即使也使用 tun0 也不会触发。断开、切换或无法确认归属时，守护进程在下一轮检查撤销本模块的规则并停止核心。默认轮询间隔为 3 秒，切换有短暂延迟。多 VPN 并存或系统未提供所需字段时保持待机。
 
@@ -26,18 +36,18 @@ WebUI 采用 Material 3 Expressive 风格，支持 KernelSU 边到边显示、�
 - **KernelSU WebUI**：支持模式切换、DNS 与自定义域名编辑、在线更新 Geo 数据库及查看实时分流命中记录。
 
 ## 构建可刷入模块 ZIP（推荐 GitHub Actions）
-由于 v0.3.1 包含需要交叉编译的 `arm64` Go 引擎及体积约 15MB 的 Geo 数据库，**请直接推送到 GitHub 自动构建**：
+由于 v0.4.0 包含需要交叉编译的 `arm64` Go 引擎及体积约 15MB 的 Geo 数据库，**请直接推送到 GitHub 自动构建**：
 1. 解压本仓库并推送到你的 GitHub 仓库 `main` 分支：
    ```bash
    git init
    git add .
-   git commit -m "feat: release WARP Split v0.3.1 with GeoIP/GeoSite TPROXY & Split DNS"
+   git commit -m "feat: release WARP Split v0.4.0 with GeoIP/GeoSite TPROXY & Split DNS"
    git branch -M main
    git remote add origin <你的仓库地址>
    git push -u origin main
    ```
 2. 打开 GitHub 仓库的 **Actions** 页签，等待工作流自动完成 Go 单元测试、交叉编译 `warp-split-core (arm64)`、下载最新 `geoip.dat` / `geosite.dat` 并打包。
-3. 下载 Artifact 中的 `warp-split-v0.3.1.zip`（或推送 `git tag v0.3.1 && git push origin v0.3.1` 从 Releases 下载），在 KernelSU Manager 刷入并重启。
+3. 下载 Artifact 中的 `warp-split-v0.4.0.zip`（或推送 `git tag v0.4.0 && git push origin v0.4.0` 从 Releases 下载），在 KernelSU Manager 刷入并重启。
 
 ## 使用建议
 - 建议在手机系统设置中将 **私人 DNS** 设为“关闭”或“自动”，以便让 Split DNS 接管全部域名解析，让国内应用拿到最优国内 CDN 节点。

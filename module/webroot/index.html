@@ -9,7 +9,7 @@
 </head>
 <body>
 <header><svg class="brand" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="currentColor"/><path d="M10 27v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5M10 9v3m10 13h5" stroke="var(--onAccent)" stroke-width="3" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
-<h1>WARP Split</h1><span id="version">v0.3.1</span><button id="refresh" class="icon" aria-label="刷新状态" data-icon="refresh"></button></header>
+<h1>WARP Split</h1><span id="version">v0.4.0</span><button id="refresh" class="icon" aria-label="刷新状态" data-icon="refresh"></button></header>
 <main>
 <section id="home">
 <div id="hero" class="hero">
@@ -26,20 +26,34 @@
 <button data-mode="global" aria-pressed="false" disabled><i data-icon="globe"></i><span>全局 Zero Trust<small>使用官方隧道，保留 Play 商店修复</small></span><b></b></button>
 </div>
 <h3>当前网络</h3>
-<div class="card pair">
+<div class="card network"><div class="line"><strong id="linkType">—</strong><span id="simName">读取数据卡…</span></div>
+<div class="pair">
 <div><i data-icon="wifi"></i><small>直连接口</small><strong id="iface">—</strong><small id="direct">—</small></div>
 <div><i data-icon="shield"></i><small>隧道接口</small><strong id="tun">—</strong><small id="vpn">—</small></div>
 </div>
-<h3>本次核心运行统计</h3>
+</div>
+<h3>实时流量 <span class="sub">双向转发</span></h3>
+<div class="rates">
+<div><small>直连</small><strong id="directRate">—</strong><small id="directTotal">—</small></div>
+<div><small>隧道</small><strong id="proxyRate">—</strong><small id="proxyTotal">—</small></div>
+</div>
+<h3>核心统计</h3>
 <div class="card counters">
 <div class="line"><span>直连 <strong id="dc">—</strong></span><span>隧道 <strong id="pc">—</strong></span></div>
 <div id="bar"><div></div></div>
 <div class="line"><small>DNS 直连 / 隧道</small><span id="dnsNum">—</span></div>
 </div>
+<div class="card runtime">
+<div class="line"><small>运行时间</small><span id="uptime">—</span></div>
+<div class="line"><small>常驻内存</small><span id="memory">—</span></div>
+<div class="line"><small>DNS 映射</small><span id="cacheSize">—</span></div>
+<div class="actions"><button class="tint" id="flush" disabled>清空缓存</button><button class="tint" id="resetStats" disabled>重置统计</button></div>
+</div>
 <p id="foot" class="note"></p>
 </section>
 <section id="db" hidden>
 <h2>规则库</h2><p class="desc">分别检查两个文件的 SHA-256，仅下载有变化的规则库。</p>
+<button id="reloadGeo" class="tint" hidden>重新加载本地规则</button>
 <div id="dbCards"></div>
 <div class="card update">
 <div class="line"><strong id="phase">尚未检查</strong><span id="percent"></span></div>
@@ -51,6 +65,11 @@
 </section>
 <section id="log" hidden>
 <h2>活动记录</h2><p class="desc">最近 20 条连接 · 页面打开时自动刷新</p>
+<div class="card privacy">
+<label class="line">记录最近连接<input type="checkbox" role="switch" id="logging" disabled></label>
+<small>关闭后立即清除已有记录。分流与流量统计继续运行。</small>
+<button class="tint" id="erase" disabled>清空访问记录</button>
+</div>
 <div id="traffic" class="card"></div>
 <details class="card"><summary>守护进程日志</summary><pre id="daemonLogs"></pre></details>
 <details class="card"><summary>IPv4 策略路由</summary><pre id="rules"></pre></details>

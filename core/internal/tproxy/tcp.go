@@ -109,7 +109,9 @@ func (s *TCPServer) handleConn(client net.Conn) {
 	defer upstream.Close()
 
 	if n > 0 {
-		if _, err := upstream.Write(buf[:n]); err != nil {
+		written, err := upstream.Write(buf[:n])
+		s.router.RecordBytes(dec.Action, written)
+		if err != nil {
 			return
 		}
 	}
@@ -118,17 +120,30 @@ func (s *TCPServer) handleConn(client net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(meter{upstream, s.router, dec.Action}, client)
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(client, upstream)
+		_, _ = io.Copy(meter{client, s.router, dec.Action}, upstream)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	wg.Wait()
+}
+
+// Count forwarded payload as it is written, including long-lived streams.
+type meter struct {
+	dst    io.Writer
+	rt     *router.Router
+	action router.Action
+}
+
+func (m meter) Write(b []byte) (int, error) {
+	n, e := m.dst.Write(b)
+	m.rt.RecordBytes(m.action, n)
+	return n, e
 }

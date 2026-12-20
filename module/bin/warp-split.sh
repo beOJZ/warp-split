@@ -16,6 +16,8 @@ RULES="$DATA_DIR/owned.rules.$(cat /proc/sys/kernel/random/boot_id)"
 CF_PACKAGE=com.cloudflare.cloudflareoneagent
 umask 077
 VERSION=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null)
+SOCKET="$DATA_DIR/run/core.sock"
+POLICY_FILE="$DATA_DIR/applied.policy"
 GEO_LOCK="$DATA_DIR/geo-update.lock"
 
 # 固定路由优先级（高于 Android VPN 的 13000）
@@ -75,6 +77,7 @@ daemon_alive() {
 }
 
 load_conf() {
+    ACCESS_LOG=1
     ENABLED=1
     MODE="bypass_cn"
     FIX_GOOGLE_PLAY=1
@@ -92,6 +95,7 @@ load_conf() {
         cp -f "$MODDIR/config/warp_split.conf" "$CONF_FILE"
     fi
     [ -f "$CONF_FILE" ] && . "$CONF_FILE"
+    case "$ACCESS_LOG" in 1) ;; *) ACCESS_LOG=0;; esac
 }
 
 get_pkg_uids() {
@@ -118,9 +122,17 @@ get_cf_uids() {
 
 # Require a unique connected VPN, exact app, interface and package UID.
 # A different app may immediately reuse tun0 after a disconnect.
+network_info() {
+    if [ -n "$snapshot" ]; then printf '%s\n' "$snapshot"; else dumpsys connectivity 2>/dev/null; fi
+}
+
+capture_network() {
+    dumpsys connectivity 2>/dev/null | grep -E 'Active default network:|NetworkAgentInfo.*ni\{(MOBILE|VPN|WIFI|ETHERNET)'
+}
+
 cf_network() {
     local owner
-    owner=$(dumpsys connectivity 2>/dev/null | awk -v dev="$VPN_IFACE" -v pkg="$CF_PACKAGE" '
+    owner=$(network_info | awk -v dev="$VPN_IFACE" -v pkg="$CF_PACKAGE" '
         /NetworkAgentInfo.*ni\{VPN CONNECTED/ {
             count++
             if (!index($0, "extra: VPN:" pkg "}") || !index($0, "InterfaceName: " dev " ")) next
@@ -157,7 +169,7 @@ get_vpn_table() {
 # During a SIM handoff, leave traffic in Cloudflare until Android agrees.
 get_direct_table() {
     local info dev sub kind expected tbl
-    info=$(dumpsys connectivity 2>/dev/null | awk '
+    info=$(network_info | awk '
         /Active default network:/ { active=$NF }
         /NetworkAgentInfo.*ni\{(MOBILE|WIFI|ETHERNET)[^}]* CONNECTED/ {
             if (!match($0,/network\{[0-9]+\}/)) next
@@ -277,6 +289,22 @@ is_core_running() {
     return 1
 }
 
+control() {
+    "$CORE_BIN" -socket "$SOCKET" -ctl "$1"
+}
+
+configure_core() {
+    "$CORE_BIN" -socket "$SOCKET" -ctl "$1" -logging="$ACCESS_LOG" \
+        -cn-dns "$CN_DNS" -proxy-dns "$PROXY_DNS" \
+        -custom-direct "$CUSTOM_DIRECT_DOMAINS" -custom-proxy "$CUSTOM_PROXY_DOMAINS"
+}
+
+reload_geo() {
+    is_core_running || return 0
+    control reload-geo >/dev/null || return 1
+    rm -f "$DATA_DIR/geo-warning"
+}
+
 start_core() {
     stop_core
     if [ ! -x "$CORE_BIN" ]; then
@@ -291,16 +319,28 @@ start_core() {
         fi
     done
 
-    nohup "$CORE_BIN"         -mode "$MODE"         -tproxy-port "$TPROXY_PORT"         -dns-port "$DNS_PORT"         -geoip "$GEO_DIR/geoip.dat"         -geosite "$GEO_DIR/geosite.dat"         -cn-dns "$CN_DNS"         -proxy-dns "$PROXY_DNS"         -custom-direct "$CUSTOM_DIRECT_DOMAINS"         -custom-proxy "$CUSTOM_PROXY_DOMAINS"         > "$CORE_LOG_FILE" 2>&1 &
+    nohup "$CORE_BIN" -socket "$SOCKET" -logging="$ACCESS_LOG" -mode "$MODE" \
+        -tproxy-port "$TPROXY_PORT" -dns-port "$DNS_PORT" \
+        -geoip "$GEO_DIR/geoip.dat" -geosite "$GEO_DIR/geosite.dat" \
+        -cn-dns "$CN_DNS" -proxy-dns "$PROXY_DNS" \
+        -custom-direct "$CUSTOM_DIRECT_DOMAINS" -custom-proxy "$CUSTOM_PROXY_DOMAINS" \
+        </dev/null > "$CORE_LOG_FILE" 2>&1 &
 
     local cpid=$!
     echo "$cpid" > "$CORE_PID_FILE"
-    sleep 0.5
-    if ! kill -0 "$cpid" 2>/dev/null; then
+    local tries=0
+    while kill -0 "$cpid" 2>/dev/null && [ "$tries" -lt 50 ]; do
+        if [ -S "$SOCKET" ] && control status >/dev/null 2>&1; then break; fi
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    if [ "$tries" -ge 50 ] || ! kill -0 "$cpid" 2>/dev/null; then
+        stop_core
         log "错误: warp-split-core 启动失败，请查看 $CORE_LOG_FILE"
         rm -f "$CORE_PID_FILE"
         return 1
     fi
+    rm -f "$DATA_DIR/geo-warning"
     log "warp-split-core 已启动 (PID=$cpid, mode=$MODE)"
     return 0
 }
@@ -458,12 +498,16 @@ apply_bypass_cn_rules() {
 }
 
 apply_rules_internal() {
-    local force="$1"
+    local force="$1" policy snapshot
+    snapshot=""
     load_conf
 
     local vpn_tbl direct_tbl sig old_sig core_alive
     vpn_tbl=""
-    [ "$ENABLED" = 1 ] && vpn_tbl="$(get_vpn_table)"
+    if [ "$ENABLED" = 1 ]; then
+        snapshot="$(capture_network)"
+        vpn_tbl="$(get_vpn_table)"
+    fi
     if [ -z "$vpn_tbl" ]; then
         if [ -f "$STATE_FILE" ] || [ -f "$RULES" ] || [ -f "$CORE_PID_FILE" ]; then
             cleanup
@@ -473,10 +517,12 @@ apply_rules_internal() {
     fi
 
     direct_tbl="$(get_direct_table)"
+    snapshot=""
     core_alive="0"
     is_core_running && core_alive="1"
 
-    sig="${ENABLED}|${MODE}|${FIX_GOOGLE_PLAY}|${vpn_tbl}|${direct_tbl}|${CN_DNS}|${PROXY_DNS}|${CUSTOM_DIRECT_DOMAINS}|${CUSTOM_PROXY_DOMAINS}"
+    sig="${ENABLED}|${MODE}|${FIX_GOOGLE_PLAY}|${vpn_tbl}|${direct_tbl}|$VPN_IFACE|$TPROXY_PORT|$DNS_PORT|$PLAY_STORE_PKG"
+    policy="$ACCESS_LOG|${CN_DNS}|${PROXY_DNS}|${CUSTOM_DIRECT_DOMAINS}|${CUSTOM_PROXY_DOMAINS}"
     old_sig=""
     [ -f "$STATE_FILE" ] && old_sig="$(cat "$STATE_FILE" 2>/dev/null)"
 
@@ -486,11 +532,17 @@ apply_rules_internal() {
     fi
 
     if [ "$force" != "force" ] && [ "$sig" = "$old_sig" ]; then
+        if [ "$core_alive" = 1 ] && [ "$MODE" = bypass_cn ] && [ -n "$direct_tbl" ] &&
+            [ "$policy" != "$(cat "$POLICY_FILE" 2>/dev/null)" ]; then
+            configure_core configure >/dev/null || { log "热重载失败，保留原配置"; return 1; }
+            printf '%s\n' "$policy" > "$POLICY_FILE"
+            log "已热重载 DNS、自定义域名与记录设置"
+        fi
         return 0
     fi
 
     cleanup
-    echo "$sig" > "$STATE_FILE" || return 1
+    printf '%s\n' "$sig" > "$STATE_FILE" || return 1
     [ "$(get_vpn_table)" = "$vpn_tbl" ] || { cleanup; return 1; }
 
     # 只有确认当前 VPN 为 Cloudflare One 后才能接管 Play。
@@ -510,7 +562,10 @@ apply_rules_internal() {
     if start_core; then
         [ "$(get_direct_table)" = "$direct_tbl" ] || { cleanup; return 1; }
         [ "$(get_vpn_table)" = "$vpn_tbl" ] || { cleanup; return 1; }
+        printf '%s\n' "$policy" > "$POLICY_FILE"
         apply_bypass_cn_rules "$vpn_tbl" "$direct_tbl"
+    else
+        return 1
     fi
 }
 
@@ -518,7 +573,7 @@ cleanup() {
     clear_iptables
     clear_ip_rules
     stop_core
-    rm -f "$STATE_FILE"
+    rm -f "$STATE_FILE" "$POLICY_FILE"
 }
 
 apply_once() {
@@ -529,11 +584,10 @@ apply_once() {
 geo_worker() {
     flock -n 0 || return 2
     local task="$1" msg
-    rm -f "$DATA_DIR/geo-warning"
     if "$CORE_BIN" -geo-action "$task" -geo-dir "$GEO_DIR"; then
         if grep -q '"Phase":"updated"' "$GEO_DIR/progress.json"; then
             msg="规则库更新完成"
-            if ! apply_once force; then
+            if ! with_lock reload_geo; then
                 msg="规则库已保存，重载失败，请重新加载"
                 echo "$msg" > "$DATA_DIR/geo-warning"
             fi
@@ -610,6 +664,26 @@ run_daemon() {
     done
 }
 
+# Only expose slot and carrier, never subscriber identifiers or phone numbers.
+mobile_info() {
+    local sub slot carrier rat
+    sub="$(settings get global multi_sim_data_call 2>/dev/null)"
+    case "$sub" in ''|*[!0-9]*) return;; esac
+    slot=$(dumpsys isub 2>/dev/null | awk -v wanted="$sub" '
+        /simSlotIndex=/ {
+            if (!match($0,/(^|[ {,])(id|subscriptionId)=[0-9]+/)) next
+            id=substr($0,RSTART,RLENGTH);sub(/.*=/,"",id)
+            if (id==wanted && match($0,/simSlotIndex=[0-9]+/)) {
+                s=substr($0,RSTART,RLENGTH);sub(/.*=/,"",s);print s+1;exit
+            }
+        }')
+    [ -n "$slot" ] || return
+    carrier=$(getprop gsm.sim.operator.alpha | awk -F, -v i="$slot" '{print $i}')
+    rat=$(getprop gsm.network.type | awk -F, -v i="$slot" '{print $i}')
+    case "$rat" in NR*|5G*) rat=5G;; LTE*|4G*) rat=4G;; UNKNOWN) rat="";; esac
+    printf 'SIM_SLOT=%s\nCARRIER=%s\nRADIO=%s\n' "$slot" "$carrier" "$rat"
+}
+
 print_status() {
     load_conf
     local pid alive core_alive vpn_tbl direct_tbl api_json
@@ -618,14 +692,18 @@ print_status() {
     daemon_alive "$pid" && alive="running"
     core_alive="stopped"
     is_core_running && core_alive="running"
+    local snapshot
+    snapshot="$(capture_network)"
     vpn_tbl="$(get_vpn_table)"
     direct_tbl="$(get_direct_table)"
+    mobile_info
 
     api_json="{}"
-    if [ "$core_alive" = "running" ] && command -v curl >/dev/null 2>&1; then
-        api_json="$(curl -fsS --max-time 1 http://127.0.0.1:17895/status 2>/dev/null || echo '{}')"
+    if [ "$core_alive" = running ]; then
+        api_json="$(control "$1" 2>/dev/null)" || api_json="{}"
     fi
-
+    echo "ACCESS_LOG=$ACCESS_LOG"
+    echo "VPN_IFACE=$VPN_IFACE"
     local gip_sz gsite_sz
     gip_sz=$(wc -c < "$GEO_DIR/geoip.dat" 2>/dev/null || echo 0)
     gsite_sz=$(wc -c < "$GEO_DIR/geosite.dat" 2>/dev/null || echo 0)
@@ -649,16 +727,22 @@ print_status() {
     echo "GEOIP_SIZE=${gip_sz}"
     echo "GEOSITE_SIZE=${gsite_sz}"
     echo "---CORE_JSON---"
-    echo "$api_json"
+    printf '%s\n' "$api_json"
     echo "---RULES_V4---"
+    [ "$1" = logs ] || return 0
     ip rule show | grep -E "^(${PREF_TPROXY}|${PREF_DIRECT_MARK}|${PREF_PROXY_MARK}|${PREF_PLAY_FIX}):"
     echo "---LOGS---"
-    tail -n 12 "$LOG_FILE" 2>/dev/null
+    tail -n 12 "$LOG_FILE" 2>/dev/null || :
 }
 
 case "$1" in
     daemon) run_daemon ;;
-    reload|apply) apply_once "force" ;;
+    reload) apply_once auto ;;
+    apply) apply_once force ;;
+    sample) control status ;;
+    records) control logs ;;
+    clear-cache|clear-logs|reset-stats) control "$1" ;;
+    reload-geo) is_core_running && with_lock reload_geo ;;
     geo-status) geo_status 0<>"$GEO_LOCK" ;;
     geo-worker) geo_worker "$2" 0<>"$GEO_LOCK" ;;
     geo-start)
@@ -670,9 +754,10 @@ case "$1" in
     clear) with_lock cleanup ;;
     stop) with_lock stop_daemon ;;
 
-    status) print_status ;;
+    status) print_status logs ;;
+    summary) print_status status ;;
     *)
-        echo "Usage: $0 {daemon|reload|update-geo|clear|stop|status}"
+        echo "Usage: $0 {daemon|reload|apply|update-geo|reload-geo|clear|stop|status|summary|sample|records|clear-cache|clear-logs|reset-stats}"
         exit 1
         ;;
 esac
