@@ -7,6 +7,8 @@ import (
 
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
 
 	"syscall"
 	"time"
@@ -36,6 +38,9 @@ func main() {
 	proxyDNS := flag.String("proxy-dns", "1.1.1.1:53,8.8.8.8:53", "Comma-separated Zero Trust DNS upstreams")
 	customDirect := flag.String("custom-direct", "", "Custom direct domains")
 	customProxy := flag.String("custom-proxy", "", "Custom Zero Trust domains")
+	autoD := flag.Bool("auto-direct", false, "adaptive direct DNS")
+	autoP := flag.Bool("auto-proxy", false, "adaptive tunnel DNS")
+	profile := flag.String("network", "unknown", "network memory key")
 	flag.Parse()
 
 	if *showVersion {
@@ -51,7 +56,7 @@ func main() {
 		}
 		return
 	}
-	config := policy{*cnDNS, *proxyDNS, *customDirect, *customProxy, *logging}
+	config := policy{*cnDNS, *proxyDNS, *customDirect, *customProxy, *logging, *autoD, *autoP}
 	if *ctl != "" {
 		if err := call(*socket, request{*ctl, config}); err != nil {
 			log.Fatal(err)
@@ -81,7 +86,11 @@ func main() {
 	if err := config.apply(rt); err != nil {
 		log.Fatal(err)
 	}
-	dnsSrv := dns.NewServer(dns.Config{
+	var history string
+	if regexp.MustCompile("^(sim-[0-9]+|wifi-[a-f0-9]{16})$").MatchString(*profile) {
+		history = filepath.Join(filepath.Dir(filepath.Dir(*socket)), "dns-memory", *profile+".json")
+	}
+	dnsSrv := dns.NewServer(dns.Config{HistoryPath: history,
 		ListenV4: "127.0.0.1:" + *dnsPort,
 		ListenV6: "[::1]:" + *dnsPort,
 	}, rt)
@@ -102,7 +111,7 @@ func main() {
 	}
 	defer udpSrv.Close()
 
-	mgr := &manager{rt: rt, ipPath: *geoipPath, sitePath: *geositePath, started: time.Now()}
+	mgr := &manager{rt: rt, dns: dnsSrv, ipPath: *geoipPath, sitePath: *geositePath, started: time.Now()}
 	listener, err := mgr.listen(*socket)
 	if err != nil {
 		log.Fatal(err)

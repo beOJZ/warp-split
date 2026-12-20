@@ -9,6 +9,15 @@ grep -q '^apply_rules_internal()' "$tmp/functions.sh"
 set +e
 . "$tmp/functions.sh"
 # Test definitions are sourced with an isolated DATA_DIR and no real network writes.
+# Upgrade from v0.4 without new mode flags.
+printf '%s\n' 'CN_DNS="9.9.9.9:53"' > "$CONF_FILE"
+load_conf
+[ "$AUTO_DIRECT:$AUTO_PROXY" = "0:1" ] || exit 1
+printf '%s\n' 'AUTO_DIRECT=1' 'AUTO_PROXY=0' > "$CONF_FILE"
+load_conf
+[ "$AUTO_DIRECT:$AUTO_PROXY" = "1:0" ] || exit 1
+rm -f "$CONF_FILE"
+echo 'PASS DNS migration and explicit overrides'
 fail() { echo "FAIL: $*" >&2; exit 1; }
 TRACE="$DATA_DIR/trace"
 ip() {
@@ -39,6 +48,7 @@ dumpsys() {
 ipt() { echo "ipt $*" >> "$TRACE"; }
 ip6t() { echo "ip6t $*" >> "$TRACE"; }
 ip6tables() { :; }
+control() { [ "$1" = dns-ready ] || fail unexpected-control; }
 start_core() { echo core-start >> "$TRACE"; }
 stop_core() { echo core-stop >> "$TRACE"; }
 is_core_running() { return 0; }
@@ -124,12 +134,14 @@ mode=bypass_cn
 active=127
 apply_once auto
 grep -q '9901 fwmark .* lookup 1018' "$RULES" || fail 'second SIM'
+grep -q 'sim-2$' "$STATE_FILE" || fail 'SIM2 profile'
 active=128
 apply_once auto
 if grep -q '9901 fwmark' "$RULES"; then fail 'handoff mismatch'; fi
 sim=1
 apply_once auto
 grep -q '9901 fwmark .* lookup 1017' "$RULES" || fail 'first SIM'
+grep -q 'sim-1$' "$STATE_FILE" || fail 'SIM1 profile'
 active=102
 apply_once auto
 grep -q '9901 fwmark .* lookup 1024' "$RULES" || fail 'wifi recovery'

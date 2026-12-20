@@ -18,6 +18,7 @@ const (
 )
 
 type Decision struct {
+	AutoDNS    bool
 	generation uint64
 	Action     Action
 	Reason     string
@@ -58,6 +59,7 @@ type Stats struct {
 }
 
 type Router struct {
+	autoDirect, autoProxy   bool
 	directBytes, proxyBytes atomic.Uint64
 	logging                 bool
 	// Generation and upstreams share the policy lock.
@@ -119,8 +121,10 @@ func (r *Router) Resolve(domain string) (Decision, []string) {
 	dec := r.decideDomain(domain)
 	dec.generation = r.generation
 	if dec.Action == ActionDirect {
+		dec.AutoDNS = r.autoDirect
 		return dec, r.directDNS
 	}
+	dec.AutoDNS = r.autoProxy
 	return dec, r.proxyDNS
 }
 func (r *Router) decideDomain(domain string) Decision {
@@ -366,13 +370,21 @@ func (r *Router) ReplaceGeo(ip *geo.GeoIPMatcher, site *geo.GeoSiteMatcher) {
 	r.geoSite = site
 	r.invalidate()
 }
-func (r *Router) Configure(direct, proxy []string, cd, cp *geo.GeoSiteMatcher, logging bool) {
+func (r *Router) Configure(direct, proxy []string, cd, cp *geo.GeoSiteMatcher, logging bool, autoDirect, autoProxy bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.autoDirect = autoDirect
+	r.autoProxy = autoProxy
 	r.directDNS = direct
 	r.proxyDNS = proxy
 	r.customDirect = cd
 	r.customProxy = cp
 	r.SetLogging(logging)
 	r.invalidate()
+}
+
+func (r *Router) DNSPools() ([]string, []string, bool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.directDNS, r.proxyDNS, r.autoDirect, r.autoProxy
 }

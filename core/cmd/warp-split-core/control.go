@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"warp-split-core/internal/dns"
 	"warp-split-core/internal/geo"
 	"warp-split-core/internal/router"
 )
@@ -21,6 +22,7 @@ import (
 type policy struct {
 	DirectDNS, ProxyDNS, Direct, Proxy string
 	Logging                            bool
+	AutoD, AutoP                       bool
 }
 type request struct {
 	Op     string
@@ -33,10 +35,12 @@ type snapshot struct {
 	PID    int    `json:"pid"`
 }
 type response struct {
+	DNS      *dns.Report
 	Error    string
 	Snapshot *snapshot
 }
 type manager struct {
+	dns              *dns.Server
 	rt               *router.Router
 	ipPath, sitePath string
 	started          time.Time
@@ -54,7 +58,19 @@ func parseServers(raw string) ([]string, error) {
 		if err != nil || ap.Port() == 0 || ap.Addr().IsUnspecified() {
 			return nil, errors.New("DNS 地址或端口无效")
 		}
-		out = append(out, ap.String())
+		seen := false
+		for _, v := range out {
+			if v == ap.String() {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			out = append(out, ap.String())
+		}
+		if len(out) > 16 {
+			return nil, errors.New("每组最多 16 个 DNS 地址")
+		}
 	}
 	return out, nil
 }
@@ -95,7 +111,7 @@ func (p policy) apply(rt *router.Router) error {
 		return e
 	}
 	if rt != nil {
-		rt.Configure(a, b, d, x, p.Logging)
+		rt.Configure(a, b, d, x, p.Logging, p.AutoD, p.AutoP)
 	}
 	return nil
 }
@@ -104,7 +120,20 @@ func (m *manager) change(q request) error {
 	defer m.mu.Unlock()
 	switch q.Op {
 	case "configure":
-		return q.Policy.apply(m.rt)
+		beforeD, beforeP, da, pa := m.rt.DNSPools()
+		if err := q.Policy.apply(m.rt); err != nil {
+			return err
+		}
+		d, p, newD, newP := m.rt.DNSPools()
+		if m.dns != nil && (newD != da || newP != pa || strings.Join(beforeD, ",") != strings.Join(d, ",") || strings.Join(beforeP, ",") != strings.Join(p, ",")) {
+			m.dns.Probe("config")
+		}
+	case "dns-ready":
+		m.dns.Probe("ready")
+	case "dns-test":
+		if !m.dns.Probe("manual") {
+			return errors.New("正在测速或路由尚未就绪")
+		}
 	case "reload-geo":
 		tags := []string{"cn", "private"}
 		ip, e := geo.LoadGeoIP(m.ipPath, tags)
@@ -145,6 +174,9 @@ func (m *manager) serve(c net.Conn) {
 	var reply response
 	if err := json.NewDecoder(io.LimitReader(c, 128<<10)).Decode(&q); err != nil {
 		reply.Error = "invalid request"
+	} else if q.Op == "dns-status" {
+		report := m.dns.Report()
+		reply.DNS = &report
 	} else if q.Op == "status" || q.Op == "logs" {
 		reply.Snapshot = &snapshot{m.rt.GetStats(q.Op == "logs"), int64(time.Since(m.started).Seconds()), rss(), os.Getpid()}
 	} else if err := m.change(q); err != nil {
@@ -230,6 +262,9 @@ func call(path string, q request) error {
 	}
 	if reply.Error != "" {
 		return errors.New(reply.Error)
+	}
+	if reply.DNS != nil {
+		return json.NewEncoder(os.Stdout).Encode(reply.DNS)
 	}
 	if reply.Snapshot != nil {
 		return json.NewEncoder(os.Stdout).Encode(reply.Snapshot)

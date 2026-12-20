@@ -16,11 +16,13 @@ import (
 )
 
 type Config struct {
-	ListenV4 string
-	ListenV6 string
+	HistoryPath string
+	ListenV4    string
+	ListenV6    string
 }
 
 type Server struct {
+	sel    *selector
 	cfg    Config
 	router *router.Router
 
@@ -30,7 +32,7 @@ type Server struct {
 }
 
 func NewServer(cfg Config, r *router.Router) *Server {
-	return &Server{cfg: cfg, router: r}
+	return &Server{cfg: cfg, router: r, sel: newSelector(cfg.HistoryPath)}
 }
 
 func (s *Server) Start() error {
@@ -61,6 +63,7 @@ func (s *Server) Close() {
 		_ = ln.Close()
 	}
 	s.wg.Wait()
+	s.sel.flush(true)
 }
 
 func (s *Server) listenUDP(network, addr string) error {
@@ -146,22 +149,16 @@ func (s *Server) handleQuery(req []byte, useTCP bool) ([]byte, error) {
 	if dec.Action == router.ActionDirect {
 		mark = tproxy.MarkDirect
 	}
-	var resp []byte
-	var lastErr error
-	for _, up := range upstreams {
-		if useTCP {
-			resp, lastErr = exchangeTCP(up, req, mark)
-		} else {
-			resp, lastErr = exchangeUDP(up, req, mark)
-		}
-		if lastErr == nil && len(resp) >= 12 {
-			break
-		}
+	if dec.AutoDNS {
+		s.Probe("traffic")
 	}
-	if lastErr != nil {
-		return nil, lastErr
+	resp, err := s.sel.query(req, mark, upstreams, useTCP, dec.AutoDNS)
+	if err != nil {
+		return nil, err
 	}
-
+	if resp[2]&2 != 0 || resp[3]&15 != 0 {
+		return resp, nil
+	}
 	ips := ParseAnswerIPs(resp)
 	s.router.RecordDNS(ips, dec)
 	return resp, nil

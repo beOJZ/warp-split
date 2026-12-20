@@ -134,6 +134,118 @@ const fmt=(x,time=false)=>{
 function label(tag,str,cls){
  const e=document.createElement(tag);e.textContent=str;if(cls)e.className=cls;return e;
 }
+// Presets never add a server until the user selects its address.
+const dnsGroups=[
+ {key:'CN_DNS',mode:'AUTO_DIRECT',pool:'Direct',title:'大陆直连',icon:'fork',providers:[
+ ['阿里','223.5.5.5','223.6.6.6'],['腾讯 DNSPod','119.29.29.29'],['百度','180.76.76.76'],['114 DNS','114.114.114.114','114.114.115.115']]},
+ {key:'PROXY_DNS',mode:'AUTO_PROXY',pool:'Tunnel',title:'Zero Trust 隧道',icon:'shield',providers:[
+ ['Cloudflare','1.1.1.1','1.0.0.1'],['Google','8.8.8.8','8.8.4.4'],['Quad9 · 安全过滤','9.9.9.9','149.112.112.112'],['AdGuard · 广告过滤','94.140.14.14','94.140.15.15']]}
+];
+let dnsReport=null,readingDNS=false,dnsTimer,dnsTest=false;
+const dnsModes={};
+function addresses(group){
+ return $(group.key).value.split(/[,\s]+/).filter(Boolean).map(a=>a.includes(':')?a:a+':53');
+}
+function changedDNS(){
+ return dnsGroups.some(g=>dnsModes[g.mode]!==kv[g.mode]||addresses(g).join(',')!==(kv[g.key]||'').split(',').map(v=>v.trim()).filter(Boolean).map(a=>a.includes(':')?a:a+':53').join(','));
+}
+function dnsView(){
+ for(const g of dnsGroups){
+  const auto=dnsModes[g.mode]==='1',pool=dnsReport?.[g.pool];
+  const selected=addresses(g);
+  const container=$(g.pool);
+  for(const b of container.querySelectorAll('[data-auto]'))b.setAttribute('aria-pressed',String(b.dataset.auto===dnsModes[g.mode]));
+  for(const button of container.querySelectorAll('[data-address]'))button.setAttribute('aria-pressed',String(selected.includes(button.dataset.address)));
+  text(g.pool+'Note',auto?'按延迟和失败率选优，响应过慢时再试同组备用。':'按填写顺序使用，失败后尝试下一项。只填一个即可固定。');
+  const rows=$(g.pool+'List');
+  rows.replaceChildren();
+  if(!pool)continue;
+  const now=Date.now()/1000;
+  let rank=0;
+  for(const v of pool.Servers){
+   const row=label('div','','resolver'),info=label('div','',''),metrics=label('div','','');
+   const name=g.providers.find(p=>p.slice(1).some(ip=>ip+':53'===v.Address))?.[0]||'自定义';
+   const cooling=pool.Auto&&v.Until>now;
+   const lead=!cooling&&rank++===0;
+   info.append(label('strong',name),label('small',v.Address.replace(/^([0-9.]+):53$/,'$1')));
+   metrics.append(label('b',cooling?'冷却 '+Math.ceil(v.Until-now)+'s':v.OK?Math.round(v.Latency)+' ms':v.Failed?'无响应':'待测速',lead?'tag ok':'tag'));
+   const n=v.OK+v.Failed;
+   metrics.append(label('small',(lead?'首选 · ':'')+(n?Math.round(100*v.OK/n)+'%':'—')));
+   row.append(info,metrics);
+   if(n){
+    const detail=label('details','','resolverDetails');
+    detail.append(label('summary','查看统计'),label('small','样本 '+n+' · 成功 '+v.OK+' · 失败 '+v.Failed+(v.LastFailure?' · 最近失败 '+new Date(v.LastFailure*1000).toLocaleString('zh-CN'):'')));
+    detail.open=openedDNS.has(g.pool+v.Address);
+    detail.ontoggle=()=>{if(detail.isConnected)openedDNS[detail.open?'add':'delete'](g.pool+v.Address)};
+    row.append(detail);
+   }
+   rows.append(row);
+  }
+ }
+ const dirty=changedDNS(),busy=dnsReport?.Testing;
+ $('dnsTest').disabled=writing||dirty||busy||kv.CORE!=='running'||!dnsReport;
+ text('dnsTest',busy?'测速中…':'重新测速');
+ const link=kv.DIRECT_IFACE||'';
+ const net=/^wlan/.test(link)?'Wi-Fi':/^(rmnet|ccmni|wwan|pdp)/.test(link)?(kv.SIM_SLOT?'SIM '+kv.SIM_SLOT:'移动数据'):link||'未连接';
+ text('dnsNet',net+' · '+(dnsReport?.SaveError?'记忆保存失败':dnsReport?.Remembered?'已读取网络记忆':dnsReport?.Persistent?'独立网络记忆':'当前会话'));
+ text('dnsState',dirty?'上方数据为已生效配置，保存后再测速。':kv.CORE!=='running'?'核心待机，可先保存配置。':!dnsReport?'等待核心返回测速结果':busy?'正在测试已启用的地址…':dnsReport.LastProbe?'上次测速 '+new Date(dnsReport.LastProbe*1000).toLocaleTimeString('zh-CN',{hour12:false})+' · 成功率包含测速和实际查询':'暂无测速结果');
+}
+const openedDNS=new Set();
+function initDNS(){
+ for(const g of dnsGroups){
+  const card=label('div','','card dnsGroup');card.id=g.pool;
+  card.innerHTML='<div class="line"><i class="tile">'+icon(g.icon)+'</i><strong>'+g.title+'</strong></div>'+
+   '<div class="segments" role="group" aria-label="'+g.title+'"><button data-auto="1">自动选优</button><button data-auto="0">手动指定</button></div>'+
+   '<small id="'+g.pool+'Note"></small><div id="'+g.pool+'List"></div>'+
+   '<details><summary>选择服务商预设</summary><div class="presets"></div></details>'+
+   '<label>已选地址与自定义 DNS<input id="'+g.key+'" spellcheck="false" autocomplete="off" placeholder="IP:端口，多个用逗号分隔"></label>';
+  $('dnsGroups').append(card);
+  for(const b of card.querySelectorAll('[data-auto]'))b.onclick=()=>{dnsModes[g.mode]=b.dataset.auto;editing=true;dnsView()};
+  const list=card.querySelector('.presets');
+  for(const [name,...ips] of g.providers){
+   list.append(label('small',name));
+   for(const ip of ips){
+    const b=label('button',ip);b.dataset.address=ip+':53';
+    b.onclick=()=>{
+     const a=b.dataset.address,prev=addresses(g);
+     $(g.key).value=(prev.includes(a)?prev.filter(v=>v!==a):[...prev,a]).join(',');
+     editing=true;dnsView();
+    };
+    list.append(b);
+   }
+  }
+  $(g.key).addEventListener('input',dnsView);
+ }
+}
+async function readDNS(){
+ if(document.hidden||page!=='prefs'||readingDNS||writing)return;
+ clearTimeout(dnsTimer);
+ if(kv.CORE!=='running'){dnsReport=null;dnsView();return}
+ readingDNS=true;
+ try{
+  const data=JSON.parse(await run('dns-status'));
+  if(!data.Direct||!data.Tunnel)throw Error('尚未启动 DNS 管理');
+  dnsReport=data;
+  if(dnsTest&&!data.Testing){dnsTest=false;toast('DNS 测速完成')}
+ }catch{dnsReport=null;dnsTest=false}
+ finally{
+  readingDNS=false;
+  if(page==='prefs'&&!document.hidden){
+   dnsView();
+   dnsTimer=setTimeout(readDNS,dnsReport?.Testing?650:6000);
+  }
+ }
+}
+$('dnsTest').onclick=async()=>{
+ if(writing||dnsTest||readingDNS||changedDNS())return;
+ $('dnsTest').disabled=true;
+ try{await run('dns-test');dnsTest=true}
+ catch(e){toast(e.message)}
+ await readDNS();
+};
+initDNS();
+
+
 const fields=['CN_DNS','PROXY_DNS','CUSTOM_DIRECT_DOMAINS','CUSTOM_PROXY_DOMAINS'];
 fields.forEach(k=>$(k).oninput=()=>editing=true);
 const modes=[...document.querySelectorAll('[data-mode]')];
@@ -163,6 +275,7 @@ function telemetry(){
 }
 async function tick(){
  if(document.hidden||loading||writing||sampling)return;
+ if(page==='prefs'&&Date.now()-lastFull>15000&&!editing)return refresh();
  if(!['home','log'].includes(page))return;
  if(Date.now()-lastFull>9500)return refresh();
  if(kv.CORE!=='running'||(page==='log'&&kv.ACCESS_LOG==='0'))return;
@@ -188,7 +301,7 @@ $('resetStats').onclick=()=>maintain('reset-stats','流量与命中统计已重�
 $('logging').onchange=()=>save({ACCESS_LOG:$('logging').checked?'1':'0'});
 $('reloadGeo').onclick=()=>maintain('reload-geo','本地规则已重新加载');
 function controls(){
- for(const e of [...modes,$('logging'),$('toggle'),$('save'),$('clear')])e.disabled=writing||!kv.MODE;
+ for(const e of [...modes,$('logging'),$('toggle'),$('save'),$('saveDNS'),$('clear')])e.disabled=writing||!kv.MODE;
 }
 function render(){
  const enabled=kv.ENABLED==='1',connected=kv.VPN_TABLE&&kv.VPN_TABLE!=='disconnected',global=kv.MODE==='global';
@@ -199,7 +312,7 @@ function render(){
  text('detail',active?(global?'使用官方隧道':'大陆直连 · 其他走隧道'):!enabled?'已停止接管流量':!connected?'连接 Cloudflare One 后自动生效':!physical?'出口切换中，暂停直连':'请查看守护进程日志');
  $('toggle').setAttribute('aria-checked',String(enabled));
  modes.forEach(e=>e.setAttribute('aria-pressed',String(kv.MODE===e.dataset.mode)));
- text('version',kv.VERSION||'v0.4.1');
+ text('version',kv.VERSION||'v0.5.0');
  $('iface').parentElement.querySelector('i').innerHTML=icon(/^rmnet|^ccmni/.test(kv.DIRECT_IFACE)?'cell':'wifi');
  text('iface',kv.DIRECT_IFACE||'—');text('direct',physical?'路由表 '+kv.DIRECT_TABLE:'未识别默认网络');
  const mobile=/^(rmnet|ccmni|pdp|wwan)/.test(kv.DIRECT_IFACE);
@@ -212,6 +325,8 @@ function render(){
  $('bar').classList.toggle('empty',!(d+p));$('bar').firstElementChild.style.width=(100*d/(d+p||1))+'%';
  text('foot',(kv.CORE==='running'?'核心 '+(kv.CORE_VERSION||'运行中'):'核心待机')+'  ·  '+(kv.DAEMON==='running'?'守护进程运行中':'守护进程未运行')+'  ·  '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));
  if(!editing)fields.forEach(k=>{if(document.activeElement!==$(k))$(k).value=kv[k]||''});
+ if(!editing)for(const g of dnsGroups)dnsModes[g.mode]=kv[g.mode]||'0';
+ if(page==='prefs')dnsView();
  controls();telemetry();
  const box=$('traffic');box.replaceChildren();
  if(stats.logging===false||kv.ACCESS_LOG==='0'){box.textContent='访问记录已关闭';return}
@@ -246,6 +361,7 @@ async function refresh(manual=false){
   lastFull=Date.now();kv=next;stats=report;
   if(page==='db'&&progressState.Files&&!job)renderDB(progressState,geoBusy);
   text('rules',rules.trim()||'暂无策略');text('daemonLogs',logs.trim()||'暂无日志');render();
+  if(page==='prefs')readDNS();
   if(manual)toast('状态已刷新');
  }catch(e){if(!kv.MODE){text('health','无法读取状态');text('detail',e.message)}if(manual)toast(e.message)}
  finally{loading=false}
@@ -256,7 +372,7 @@ async function save(changes){
  try{
   // Values are validated against a restricted alphabet, never interpolated from logs.
   const edits=Object.entries(changes).map(([key,value])=>{
-   if(![...fields,'MODE','ENABLED','ACCESS_LOG'].includes(key)||!/^[a-zA-Z0-9.,:_\[\] -]*$/.test(value))throw Error('配置含不支持的字符');
+   if(![...fields,'MODE','ENABLED','ACCESS_LOG','AUTO_DIRECT','AUTO_PROXY'].includes(key)||!/^[a-zA-Z0-9.,:_\[\] -]*$/.test(value))throw Error('配置含不支持的字符');
    return "-e 's|^"+key+"=.*|"+key+'="'+value+'"|' + "'";
   });
   if(Object.values(changes).some(v=>v.length>8192))throw Error('单项配置不能超过 8192 个字符');
@@ -264,7 +380,8 @@ async function save(changes){
    const c=changes;
    await exec("/data/adb/modules/warp_split/bin/warp-split-core -ctl validate -cn-dns '"+c.CN_DNS+"' -proxy-dns '"+c.PROXY_DNS+"' -custom-direct '"+c.CUSTOM_DIRECT_DOMAINS+"' -custom-proxy '"+c.CUSTOM_PROXY_DOMAINS+"'");
   }
-  const add=changes.ACCESS_LOG===undefined?'':"grep -q '^ACCESS_LOG=' \"$t\" || printf '\\nACCESS_LOG="+changes.ACCESS_LOG+"\\n' >> \"$t\"; ";
+  const add=['ACCESS_LOG','AUTO_DIRECT','AUTO_PROXY'].filter(k=>changes[k]!==undefined)
+    .map(k=>"grep -q '^"+k+"=' \"$t\" || printf '\\n"+k+"="+changes[k]+"\\n' >> \"$t\"; ").join('');
   await exec('set -e; umask 077; f='+conf+'; t=$(mktemp "$f.XXXXXX"); sed '+edits.join(' ')+' "$f" > "$t"; '+add+'mv "$t" "$f"; /system/bin/sh '+script+' reload');
   if(changes.CN_DNS)editing=false;
   toast(changes.ACCESS_LOG==='0'?'已关闭记录并清除历史':kv.CORE!=='running'&&changes.CN_DNS?'已保存，下次启动核心时生效':'配置已应用');
@@ -275,8 +392,8 @@ $('refresh').onclick=()=>refresh(true);
 $('toggle').onclick=()=>save({ENABLED:kv.ENABLED==='1'?'0':'1'});
 $('clear').onclick=()=>save({ENABLED:'0'});
 modes.forEach(el=>el.onclick=()=>{if(el.dataset.mode!==kv.MODE)save({MODE:el.dataset.mode})});
-$('save').onclick=()=>{
- const out={};
+$('saveDNS').onclick=$('save').onclick=()=>{
+ const out={...dnsModes};
  for(const k of fields){
   const dns=k.endsWith('_DNS'),items=$(k).value.split(/[,\s]+/).filter(Boolean);
   const valid=dns?/^[0-9A-Fa-f.:\[\]]+$/:/^[a-zA-Z0-9.:_-]+$/;
@@ -370,6 +487,7 @@ for(const button of document.querySelectorAll('nav button')){
   // Paint the destination and indicator before invoking the native bridge.
   await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
   if(id!==switchId||document.hidden)return;
+  if(page==='prefs'){dnsView();if(kv.MODE&&Date.now()-lastFull<=5000)readDNS()}
   if(page==='log'||!kv.MODE||Date.now()-lastFull>5000)refresh();
   if(page==='db'){
    await pollGeo();

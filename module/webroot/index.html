@@ -9,7 +9,7 @@
 </head>
 <body>
 <header><svg class="brand" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="currentColor"/><path d="M10 27v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5M10 9v3m10 13h5" stroke="var(--onAccent)" stroke-width="3" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
-<h1>WARP Split</h1><span id="version">v0.4.1</span><button id="refresh" class="icon" aria-label="刷新状态" data-icon="refresh"></button></header>
+<h1>WARP Split</h1><span id="version">v0.5.0</span><button id="refresh" class="icon" aria-label="刷新状态" data-icon="refresh"></button></header>
 <main>
 <section id="home">
 <div id="hero" class="hero">
@@ -76,11 +76,14 @@
 </section>
 <section id="prefs" hidden>
 <h2>设置</h2>
-<h3>DNS 服务器</h3>
-<div class="card fields">
-<label>大陆直连<input id="CN_DNS" spellcheck="false" placeholder="223.5.5.5:53,119.29.29.29:53"></label>
-<label>Zero Trust 隧道<input id="PROXY_DNS" spellcheck="false" placeholder="1.1.1.1:53,8.8.8.8:53"></label>
-<small>用逗号分隔多个服务器，IPv6 地址加方括号。</small></div>
+<h3>DNS 管理</h3>
+<div class="card dnsIntro">
+<div class="line"><strong id="dnsNet">当前网络</strong><button id="dnsTest" class="tint" disabled>重新测速</button></div>
+<small id="dnsState">正在读取已启用的地址</small>
+</div>
+<div id="dnsGroups"></div>
+<p class="note">每组最多 16 个地址，用逗号分隔。IPv6 带端口时使用 [地址]:端口。仅已保存的地址参与查询和测速。手动测速也会测试手动组，但不会调整其顺序。</p>
+<button class="primary" id="saveDNS" disabled>保存并应用设置</button>
 <h3>自定义域名</h3><div class="card fields">
 <label>强制直连<textarea id="CUSTOM_DIRECT_DOMAINS" rows="2" spellcheck="false" placeholder="example.cn full:shop.example.cn"></textarea></label>
 <label>强制走隧道<textarea id="CUSTOM_PROXY_DOMAINS" rows="2" spellcheck="false" placeholder="example.org"></textarea></label>
@@ -89,6 +92,7 @@
 </div>
 <button id="clear" class="danger">停用并清理模块规则</button>
 <p class="note">仅在官方 Cloudflare One 连接时启用。切换 VPN 后守护进程待机，不接管其他 VPN。</p>
+<p class="note credit">WARP Split · 子初</p>
 </section>
 </main>
 <div id="toast" role="status" aria-live="polite" hidden></div>

@@ -15,7 +15,7 @@ import (
 func fixture(t *testing.T) (*manager, policy) {
 	t.Helper()
 	m := &manager{rt: router.New("bypass_cn", geo.NewGeoIPMatcher(), geo.NewGeoSiteMatcher(), nil, nil), started: time.Now()}
-	p := policy{"223.5.5.5", "[2606:4700:4700::1111]:53", "example.org", "", true}
+	p := policy{"223.5.5.5", "[2606:4700:4700::1111]:53", "example.org", "", true, false, false}
 	if err := p.apply(m.rt); err != nil {
 		t.Fatal(err)
 	}

@@ -1,10 +1,24 @@
-# WARP Split for Cloudflare One (v0.4.1)
+# WARP Split for Cloudflare One (v0.5.0)
+
+作者 **子初**
+
+## v0.5.0 自适应 DNS
+
+在 WebUI 的「设置 → DNS 管理」中，分别为大陆直连和 Zero Trust 隧道选择模式。初始地址仍为原来的两组。升级时，未配置模式的自定义列表保留手动顺序。勾选预设或编辑地址后点「保存并应用设置」，保存会同时应用自定义域名。每组最多 16 个不同的地址，支持 IP、IP:端口、[IPv6]:端口。默认端口 53。
+
+- 自动选优以 25% 权重更新延迟移动平均，以 20% 权重更新近期失败率。按延迟和失败惩罚排序。首选响应较慢时，在 90 至 550 毫秒后向同组再发一个请求，最多同时等待两个地址。普通查询不广播给整组。连续失败三次后冷却 60 秒。若全组冷却，仅在本组内尝试恢复。NXDOMAIN 作为正常否定结果处理。
+- 手动指定按填写顺序尝试，不做自动测速或延迟并发。填写一个地址即可固定。主动点「重新测速」会测试两组已保存的全部地址，不改变手动顺序。
+- 启用分流且路由就绪后，自动组用 www.baidu.com（直连）与 www.cloudflare.com（隧道）进行测试。此后由实际查询更新统计。超过 10 分钟后有新查询才重新测速，冷却期满也等新流量触发复测。空闲时不定时唤醒测速。测速衡量当前网络路径的 DNS 响应，无法证明上游身份，也不能保证 CDN 下载最快。
+- 每个数据订阅和可识别的 Wi-Fi 独立记录两组的成功、失败、延迟与冷却状态，存放在 /data/adb/warp_split/dns-memory/。以订阅 ID 或 Wi-Fi 名称的摘要区分，不记录访问域名、号码或明文 Wi-Fi 名称。同名 Wi-Fi 会共享历史，无法识别时仅保留会话状态。超过 7 天的样本在下次加载时忽略。
+- 服务商预设不会自行加入当前配置。Quad9 和 AdGuard 的过滤型预设需要主动选择。全局模式和待机时不启动分流 DNS。
+- 诊断命令支持 dns-status、dns-test。安装请覆盖刷入完整 ZIP 后重启，配套更新 Go 核心、Shell 和 WebUI。
+
 
 在保留官方 **Cloudflare One (Zero Trust / MASQUE)** 客户端的前提下，通过 KernelSU + Linux `TPROXY` + 零依赖 Go 分流引擎实现 **GeoIP / GeoSite 域名与 IP 透明分流**及**国内外分流 DNS**，同时保留 Google Play 商店原生隧道修复。
 
 WebUI 采用 Material 3 Expressive 风格，支持 KernelSU 边到边显示、横竖屏安全区、系统动态强调色和减少动画。管理器未提供边到边接口时保留原生边距，系统颜色不可用时使用内置配色。
 
-## v0.4.1 管理与统计
+## v0.5.0 管理与统计
 
 - 通过 KernelSU 覆盖安装后重启。WebUI、Shell 和核心需要一起升级。原有分流设置与规则库会保留。
 - 管理通道仅使用 /data/adb/warp_split/run/core.sock（目录 0700，套接字 0600）。WebUI 经 ksu.exec 调用模块脚本和 Go 客户端。没有管理用 TCP 监听或 HTTP 回退。DNS 与 TPROXY 仍需各自的监听端口。
@@ -14,7 +28,7 @@ WebUI 采用 Material 3 Expressive 风格，支持 KernelSU 边到边显示、�
 - 页面隐藏时停止定时查询。只有记录页请求详细访问记录。默认 SIM 卡通过订阅与卡槽映射识别，运营商及网络制式取自系统属性，系统未提供时显示未知。Wi-Fi 下仍可查看默认数据卡。
 - Root 诊断命令可使用 sh /data/adb/modules/warp_split/bin/warp-split.sh，参数可选 summary、status、sample、records、clear-cache、clear-logs、reset-stats 和 reload-geo。status 与 records 含访问明细，分享前请脱敏。
 
-## v0.4.1 启用条件
+## v0.5.0 启用条件
 
 仅当 Android 报告唯一已连接的 VPN 为官方 Cloudflare One（com.cloudflare.cloudflareoneagent），且包名、所有者 UID、接口和默认路由都匹配时，才启用分流和商店修复。其他 VPN 即使也使用 tun0 也不会触发。断开、切换或无法确认归属时，守护进程在下一轮检查撤销本模块的规则并停止核心。默认轮询间隔为 3 秒，切换有短暂延迟。多 VPN 并存或系统未提供所需字段时保持待机。
 
@@ -36,18 +50,18 @@ WebUI 采用 Material 3 Expressive 风格，支持 KernelSU 边到边显示、�
 - **KernelSU WebUI**：支持模式切换、DNS 与自定义域名编辑、在线更新 Geo 数据库及查看实时分流命中记录。
 
 ## 构建可刷入模块 ZIP（推荐 GitHub Actions）
-由于 v0.4.1 包含需要交叉编译的 `arm64` Go 引擎及体积约 15MB 的 Geo 数据库，**请直接推送到 GitHub 自动构建**：
+由于 v0.5.0 包含需要交叉编译的 `arm64` Go 引擎及体积约 15MB 的 Geo 数据库，**请直接推送到 GitHub 自动构建**：
 1. 解压本仓库并推送到你的 GitHub 仓库 `main` 分支：
    ```bash
    git init
    git add .
-   git commit -m "feat: release WARP Split v0.4.1 with GeoIP/GeoSite TPROXY & Split DNS"
+   git commit -m "feat: release WARP Split v0.5.0 with GeoIP/GeoSite TPROXY & Split DNS"
    git branch -M main
    git remote add origin <你的仓库地址>
    git push -u origin main
    ```
 2. 打开 GitHub 仓库的 **Actions** 页签，等待工作流自动完成 Go 单元测试、交叉编译 `warp-split-core (arm64)`、下载最新 `geoip.dat` / `geosite.dat` 并打包。
-3. 下载 Artifact 中的 `warp-split-v0.4.1.zip`（或推送 `git tag v0.4.1 && git push origin v0.4.1` 从 Releases 下载），在 KernelSU Manager 刷入并重启。
+3. 下载 Artifact 中的 `warp-split-v0.5.0.zip`（或推送 `git tag v0.5.0 && git push origin v0.5.0` 从 Releases 下载），在 KernelSU Manager 刷入并重启。
 
 ## 使用建议
 - 建议在手机系统设置中将 **私人 DNS** 设为“关闭”或“自动”，以便让 Split DNS 接管全部域名解析，让国内应用拿到最优国内 CDN 节点。

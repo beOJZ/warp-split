@@ -77,6 +77,8 @@ daemon_alive() {
 }
 
 load_conf() {
+    AUTO_DIRECT=""
+    AUTO_PROXY=""
     ACCESS_LOG=1
     ENABLED=1
     MODE="bypass_cn"
@@ -95,6 +97,11 @@ load_conf() {
         cp -f "$MODDIR/config/warp_split.conf" "$CONF_FILE"
     fi
     [ -f "$CONF_FILE" ] && . "$CONF_FILE"
+    # Preserve explicit ordering on upgrades with custom DNS lists.
+    if [ -z "$AUTO_DIRECT" ] && [ "$CN_DNS" = "223.5.5.5:53,119.29.29.29:53" ]; then AUTO_DIRECT=1; fi
+    if [ -z "$AUTO_PROXY" ] && [ "$PROXY_DNS" = "1.1.1.1:53,8.8.8.8:53" ]; then AUTO_PROXY=1; fi
+    [ "$AUTO_DIRECT" = 1 ] || AUTO_DIRECT=0
+    [ "$AUTO_PROXY" = 1 ] || AUTO_PROXY=0
     case "$ACCESS_LOG" in 1) ;; *) ACCESS_LOG=0;; esac
 }
 
@@ -168,7 +175,7 @@ get_vpn_table() {
 # Match the exact active physical network. Never take the first rmnet route.
 # During a SIM handoff, leave traffic in Cloudflare until Android agrees.
 get_direct_table() {
-    local info dev sub kind expected tbl
+    local info dev sub kind expected tbl format="$1" profile=unknown fingerprint netid
     info=$(network_info | awk '
         /Active default network:/ { active=$NF }
         /NetworkAgentInfo.*ni\{(MOBILE|WIFI|ETHERNET)[^}]* CONNECTED/ {
@@ -176,18 +183,18 @@ get_direct_table() {
             n=substr($0,RSTART+8,RLENGTH-9)
             if (!match($0,/InterfaceName: [[:alnum:]_.-]+/)) next
             dev[n]=substr($0,RSTART+15,RLENGTH-15)
-            kind[n]=($0 ~ /ni\{MOBILE/) ? "mobile" : "physical"
+            kind[n]=($0 ~ /ni\{MOBILE/) ? "mobile" : (($0 ~ /ni\{WIFI/) ? "wifi" : "physical")
             if (match($0,/SubscriptionIds: \{[0-9]+\}/)) {
                 val=substr($0,RSTART,RLENGTH)
                 gsub(/[^0-9]/,"",val)
                 subid[n]=val
             }
         }
-        END { if (active in dev) print dev[active],kind[active],subid[active] }
+        END { if (active in dev) print dev[active],kind[active],active,subid[active] }
     ')
     [ -n "$info" ] || return 1
     set -- $info
-    dev="$1"; kind="$2"; sub="$3"
+    dev="$1"; kind="$2"; netid="$3"; sub="$4"
     case "$dev" in ""|lo|tun*|dummy*|"$VPN_IFACE") return 1;; esac
     if [ "$kind" = mobile ]; then
         expected=$(settings get global multi_sim_data_call 2>/dev/null)
@@ -207,7 +214,29 @@ get_direct_table() {
             if (d==target && t!="" && t!="main" && t!="local") {print t;exit}
         }')
     [ -n "$tbl" ] || return 1
-    table_id "$tbl"
+    tbl="$(table_id "$tbl")"
+    [ -n "$tbl" ] || return 1
+    if [ "$format" = profile ]; then
+        if [ "$kind" = mobile ] && [ -n "$sub" ]; then
+            profile="sim-$sub"
+        elif [ "$kind" = wifi ]; then
+            # Only pass the digest to the core. Never store or log the SSID.
+            fingerprint=$(network_info | awk -v n="$netid" '
+                index($0,"network{" n "}") && /ni\{WIFI/ && match($0,/SSID: "[^"]+"/){
+                    v=substr($0,RSTART,RLENGTH)
+                    if (v !~ /unknown ssid/) print v
+                    exit
+                }')
+            profile="session-$netid"
+            if [ -n "$fingerprint" ]; then
+                fingerprint=$(printf '%s' "$fingerprint" | sha256sum | cut -c1-16)
+                [ -n "$fingerprint" ] && profile="wifi-$fingerprint"
+            fi
+        fi
+        printf '%s %s\n' "$tbl" "$profile"
+    else
+        echo "$tbl"
+    fi
 }
 
 clear_iptables() {
@@ -295,6 +324,7 @@ control() {
 
 configure_core() {
     "$CORE_BIN" -socket "$SOCKET" -ctl "$1" -logging="$ACCESS_LOG" \
+        -auto-direct="$AUTO_DIRECT" -auto-proxy="$AUTO_PROXY" \
         -cn-dns "$CN_DNS" -proxy-dns "$PROXY_DNS" \
         -custom-direct "$CUSTOM_DIRECT_DOMAINS" -custom-proxy "$CUSTOM_PROXY_DOMAINS"
 }
@@ -319,9 +349,10 @@ start_core() {
         fi
     done
 
-    nohup "$CORE_BIN" -socket "$SOCKET" -logging="$ACCESS_LOG" -mode "$MODE" \
+    nohup "$CORE_BIN" -network "$network_key" -socket "$SOCKET" -logging="$ACCESS_LOG" -mode "$MODE" \
         -tproxy-port "$TPROXY_PORT" -dns-port "$DNS_PORT" \
         -geoip "$GEO_DIR/geoip.dat" -geosite "$GEO_DIR/geosite.dat" \
+        -auto-direct="$AUTO_DIRECT" -auto-proxy="$AUTO_PROXY" \
         -cn-dns "$CN_DNS" -proxy-dns "$PROXY_DNS" \
         -custom-direct "$CUSTOM_DIRECT_DOMAINS" -custom-proxy "$CUSTOM_PROXY_DOMAINS" \
         </dev/null > "$CORE_LOG_FILE" 2>&1 &
@@ -498,7 +529,7 @@ apply_bypass_cn_rules() {
 }
 
 apply_rules_internal() {
-    local force="$1" policy snapshot
+    local force="$1" policy snapshot link network_key
     snapshot=""
     load_conf
 
@@ -516,13 +547,15 @@ apply_rules_internal() {
         return 0
     fi
 
-    direct_tbl="$(get_direct_table)"
+    link="$(get_direct_table profile)"
+    direct_tbl="${link%% *}"
+    network_key="${link#* }"
     snapshot=""
     core_alive="0"
     is_core_running && core_alive="1"
 
-    sig="${ENABLED}|${MODE}|${FIX_GOOGLE_PLAY}|${vpn_tbl}|${direct_tbl}|$VPN_IFACE|$TPROXY_PORT|$DNS_PORT|$PLAY_STORE_PKG"
-    policy="$ACCESS_LOG|${CN_DNS}|${PROXY_DNS}|${CUSTOM_DIRECT_DOMAINS}|${CUSTOM_PROXY_DOMAINS}"
+    sig="${ENABLED}|${MODE}|${FIX_GOOGLE_PLAY}|${vpn_tbl}|${direct_tbl}|$VPN_IFACE|$TPROXY_PORT|$DNS_PORT|$PLAY_STORE_PKG|$network_key"
+    policy="$AUTO_DIRECT|$AUTO_PROXY|$ACCESS_LOG|${CN_DNS}|${PROXY_DNS}|${CUSTOM_DIRECT_DOMAINS}|${CUSTOM_PROXY_DOMAINS}"
     old_sig=""
     [ -f "$STATE_FILE" ] && old_sig="$(cat "$STATE_FILE" 2>/dev/null)"
 
@@ -560,10 +593,11 @@ apply_rules_internal() {
 
     # 启动 Go TPROXY + Split DNS 核心；只有确认存活后才下发 iptables 拦截规则
     if start_core; then
-        [ "$(get_direct_table)" = "$direct_tbl" ] || { cleanup; return 1; }
+        [ "$(get_direct_table profile)" = "$link" ] || { cleanup; return 1; }
         [ "$(get_vpn_table)" = "$vpn_tbl" ] || { cleanup; return 1; }
         printf '%s\n' "$policy" > "$POLICY_FILE"
         apply_bypass_cn_rules "$vpn_tbl" "$direct_tbl"
+        control dns-ready >/dev/null || log "DNS 测速初始化失败"
     else
         return 1
     fi
@@ -702,6 +736,8 @@ print_status() {
     if [ "$core_alive" = running ]; then
         api_json="$(control "$1" 2>/dev/null)" || api_json="{}"
     fi
+    echo "AUTO_DIRECT=$AUTO_DIRECT"
+    echo "AUTO_PROXY=$AUTO_PROXY"
     echo "ACCESS_LOG=$ACCESS_LOG"
     echo "VPN_IFACE=$VPN_IFACE"
     local gip_sz gsite_sz
@@ -740,6 +776,7 @@ case "$1" in
     reload) apply_once auto ;;
     apply) apply_once force ;;
     sample) control status ;;
+    dns-status|dns-test) control "$1" ;;
     records) control logs ;;
     clear-cache|clear-logs|reset-stats) control "$1" ;;
     reload-geo) is_core_running && with_lock reload_geo ;;
@@ -757,7 +794,7 @@ case "$1" in
     status) print_status logs ;;
     summary) print_status status ;;
     *)
-        echo "Usage: $0 {daemon|reload|apply|update-geo|reload-geo|clear|stop|status|summary|sample|records|clear-cache|clear-logs|reset-stats}"
+        echo "Usage: $0 {daemon|reload|apply|update-geo|reload-geo|clear|stop|status|summary|sample|dns-status|dns-test|records|clear-cache|clear-logs|reset-stats}"
         exit 1
         ;;
 esac
