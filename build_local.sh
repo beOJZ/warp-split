@@ -13,7 +13,7 @@ echo "[1/4] 运行 Go 单元测试并交叉编译 linux/arm64..."
 (
   cd "$CORE_DIR"
   go test ./...
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$MOD_DIR/bin/warp-split-core" ./cmd/warp-split-core
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o "$MOD_DIR/bin/warp-split-core" ./cmd/warp-split-core
 )
 
 echo "[2/4] 检查 GeoIP / GeoSite 数据库..."

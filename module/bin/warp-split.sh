@@ -15,6 +15,8 @@ LOCK_FILE="$DATA_DIR/operation.lock"
 RULES="$DATA_DIR/owned.rules.$(cat /proc/sys/kernel/random/boot_id)"
 CF_PACKAGE=com.cloudflare.cloudflareoneagent
 umask 077
+VERSION=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null)
+GEO_LOCK="$DATA_DIR/geo-update.lock"
 
 # 固定路由优先级（高于 Android VPN 的 13000）
 PREF_TPROXY=9900
@@ -151,39 +153,49 @@ get_vpn_table() {
     table_id "$tbl"
 }
 
+# Match the exact active physical network. Never take the first rmnet route.
+# During a SIM handoff, leave traffic in Cloudflare until Android agrees.
 get_direct_table() {
-    local dev tbl
-    for dev in wlan0 wlan1 eth0; do
-        if ip link show "$dev" 2>/dev/null | grep -Eq "state UP|LOWER_UP"; then
-            tbl=$(ip route show table all 2>/dev/null | awk -v target="$dev" '
-                $1 == "default" {
-                    d=""; t=""
-                    for (i=1; i<=NF; i++) {
-                        if ($i == "dev") d=$(i+1)
-                        if ($i == "table") t=$(i+1)
-                    }
-                    if (d == target && t != "") { print t; exit }
-                }
-            ')
-            if [ -n "$tbl" ]; then
-                echo "$tbl"
-                return 0
-            fi
-        fi
-    done
-
-    ip route show table all 2>/dev/null | awk -v vpn="$VPN_IFACE" '
-        $1 == "default" {
-            d=""; t=""
-            for (i=1; i<=NF; i++) {
-                if ($i == "dev") d=$(i+1)
-                if ($i == "table") t=$(i+1)
-            }
-            if (d != "" && t != "" && d != vpn && d !~ /^(lo|dummy|p2p|ap|tun|wlan|rmnet_r)/) {
-                print t; exit
+    local info dev sub kind expected tbl
+    info=$(dumpsys connectivity 2>/dev/null | awk '
+        /Active default network:/ { active=$NF }
+        /NetworkAgentInfo.*ni\{(MOBILE|WIFI|ETHERNET)[^}]* CONNECTED/ {
+            if (!match($0,/network\{[0-9]+\}/)) next
+            n=substr($0,RSTART+8,RLENGTH-9)
+            if (!match($0,/InterfaceName: [[:alnum:]_.-]+/)) next
+            dev[n]=substr($0,RSTART+15,RLENGTH-15)
+            kind[n]=($0 ~ /ni\{MOBILE/) ? "mobile" : "physical"
+            if (match($0,/SubscriptionIds: \{[0-9]+\}/)) {
+                val=substr($0,RSTART,RLENGTH)
+                gsub(/[^0-9]/,"",val)
+                subid[n]=val
             }
         }
-    '
+        END { if (active in dev) print dev[active],kind[active],subid[active] }
+    ')
+    [ -n "$info" ] || return 1
+    set -- $info
+    dev="$1"; kind="$2"; sub="$3"
+    case "$dev" in ""|lo|tun*|dummy*|"$VPN_IFACE") return 1;; esac
+    if [ "$kind" = mobile ]; then
+        expected=$(settings get global multi_sim_data_call 2>/dev/null)
+        case "$expected" in
+            ""|null|-1) ;; # Some single-SIM devices expose only the network ID.
+            *[!0-9]*) return 1 ;;
+            *) [ "$expected" = "$sub" ] || return 1 ;;
+        esac
+    fi
+    tbl=$(ip route show table all 2>/dev/null | awk -v target="$dev" '
+        $1=="default" {
+            d=""; t=""
+            for (i=2;i<=NF;i++) {
+                if ($i=="dev") d=$(i+1)
+                if ($i=="table") t=$(i+1)
+            }
+            if (d==target && t!="" && t!="main" && t!="local") {print t;exit}
+        }')
+    [ -n "$tbl" ] || return 1
+    table_id "$tbl"
 }
 
 clear_iptables() {
@@ -460,7 +472,7 @@ apply_rules_internal() {
         return 0
     fi
 
-    direct_tbl="$(table_id "$(get_direct_table)")"
+    direct_tbl="$(get_direct_table)"
     core_alive="0"
     is_core_running && core_alive="1"
 
@@ -496,6 +508,7 @@ apply_rules_internal() {
 
     # 启动 Go TPROXY + Split DNS 核心；只有确认存活后才下发 iptables 拦截规则
     if start_core; then
+        [ "$(get_direct_table)" = "$direct_tbl" ] || { cleanup; return 1; }
         [ "$(get_vpn_table)" = "$vpn_tbl" ] || { cleanup; return 1; }
         apply_bypass_cn_rules "$vpn_tbl" "$direct_tbl"
     fi
@@ -512,48 +525,39 @@ apply_once() {
     with_lock apply_rules_internal "$1"
 }
 
-update_geo_files() {
-    log "开始在线更新 geoip.dat 与 geosite.dat..."
-    local tmp_ip="$GEO_DIR/geoip.dat.tmp"
-    local tmp_site="$GEO_DIR/geosite.dat.tmp"
-    local dl_ok=0
-
-    download_one() {
-        local name="$1"
-        local out="$2"
-        local u1="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/${name}"
-        local u2="https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/${name}"
-        if command -v curl >/dev/null 2>&1; then
-            curl -fsSL --connect-timeout 15 --max-time 60 -o "$out" "$u1" ||             curl -fsSL --connect-timeout 15 --max-time 60 -o "$out" "$u2"
-        elif command -v wget >/dev/null 2>&1; then
-            wget -q -T 30 -O "$out" "$u1" || wget -q -T 30 -O "$out" "$u2"
+# Use an independent lock so downloads never block VPN cleanup.
+geo_worker() {
+    flock -n 0 || return 2
+    local task="$1" msg
+    rm -f "$DATA_DIR/geo-warning"
+    if "$CORE_BIN" -geo-action "$task" -geo-dir "$GEO_DIR"; then
+        if grep -q '"Phase":"updated"' "$GEO_DIR/progress.json"; then
+            msg="规则库更新完成"
+            if ! apply_once force; then
+                msg="规则库已保存，重载失败，请重新加载"
+                echo "$msg" > "$DATA_DIR/geo-warning"
+            fi
         else
-            return 1
+            msg="规则库已是最新，未重复下载"
         fi
-    }
-
-    if download_one "geoip.dat" "$tmp_ip" && download_one "geosite.dat" "$tmp_site"; then
-        local sz_ip sz_site
-        sz_ip=$(wc -c < "$tmp_ip" 2>/dev/null || echo 0)
-        sz_site=$(wc -c < "$tmp_site" 2>/dev/null || echo 0)
-        if [ "$sz_ip" -gt 100000 ] && [ "$sz_site" -gt 100000 ]; then
-            mv -f "$tmp_ip" "$GEO_DIR/geoip.dat"
-            mv -f "$tmp_site" "$GEO_DIR/geosite.dat"
-            dl_ok=1
-            log "Geo 数据库更新成功 (geoip=${sz_ip}B, geosite=${sz_site}B)"
-        fi
-    fi
-
-    rm -f "$tmp_ip" "$tmp_site"
-    if [ "$dl_ok" = "1" ]; then
-        apply_once "force" || return 1
-        echo "OK"
-        return 0
     else
-        log "Geo 数据库更新失败，已保留原有文件"
-        echo "FAILED"
-        return 1
+        msg="规则库检查或更新失败，请查看 WebUI"
     fi
+    if [ "$task" = update ]; then
+        log "$msg"
+        # Some ROMs silently drop notification posts from UID 0. Only fixed messages above.
+        su 2000 -c "cmd notification post -t 'WARP Split' warp_split_geo '$msg'" </dev/null >/dev/null 2>&1 ||
+            cmd notification post -t 'WARP Split' warp_split_geo "$msg" >/dev/null 2>&1 ||
+            log "系统通知不可用，请查看 WebUI"
+    fi
+}
+
+geo_status() {
+    if flock -n 0; then echo IDLE; else echo BUSY; fi
+    if [ -s "$GEO_DIR/progress.json" ]; then cat "$GEO_DIR/progress.json"; else echo '{}'; fi
+    echo
+    if [ -s "$DATA_DIR/geo-warning" ]; then cat "$DATA_DIR/geo-warning"; fi
+    return 0
 }
 
 stop_daemon() {
@@ -577,7 +581,7 @@ register_daemon() {
     echo "$$" > "$PID_FILE" || return 1
     # The v0.2.0 mkdir lock is obsolete. Only remove an empty directory.
     rmdir "$DATA_DIR/.lock" 2>/dev/null || :
-    log "WARP Split v0.2.1 守护进程已启动 (PID=$$)"
+    log "WARP Split $VERSION 守护进程已启动 (PID=$$)"
     cleanup
     for file in "$DATA_DIR"/owned.rules.*; do
         [ -f "$file" ] && [ "$file" != "$RULES" ] && rm -f "$file"
@@ -615,7 +619,7 @@ print_status() {
     core_alive="stopped"
     is_core_running && core_alive="running"
     vpn_tbl="$(get_vpn_table)"
-    direct_tbl="$(table_id "$(get_direct_table)")"
+    direct_tbl="$(get_direct_table)"
 
     api_json="{}"
     if [ "$core_alive" = "running" ] && command -v curl >/dev/null 2>&1; then
@@ -626,6 +630,11 @@ print_status() {
     gip_sz=$(wc -c < "$GEO_DIR/geoip.dat" 2>/dev/null || echo 0)
     gsite_sz=$(wc -c < "$GEO_DIR/geosite.dat" 2>/dev/null || echo 0)
 
+    echo "VERSION=$VERSION"
+    echo "CORE_VERSION=$(sed -n 's/.*WARP Split Core \([^ ]*\) starting.*/\1/p' "$CORE_LOG_FILE" 2>/dev/null | head -1)"
+    echo "DIRECT_IFACE=$(awk -v t="$direct_tbl" '$1==t {print $2;exit}' /data/misc/net/rt_tables)"
+    echo "GEOIP_MTIME=$(stat -c %Y "$GEO_DIR/geoip.dat" 2>/dev/null)"
+    echo "GEOSITE_MTIME=$(stat -c %Y "$GEO_DIR/geosite.dat" 2>/dev/null)"
     echo "ENABLED=${ENABLED}"
     echo "MODE=${MODE}"
     echo "FIX_GOOGLE_PLAY=${FIX_GOOGLE_PLAY}"
@@ -650,7 +659,14 @@ print_status() {
 case "$1" in
     daemon) run_daemon ;;
     reload|apply) apply_once "force" ;;
-    update-geo) update_geo_files ;;
+    geo-status) geo_status 0<>"$GEO_LOCK" ;;
+    geo-worker) geo_worker "$2" 0<>"$GEO_LOCK" ;;
+    geo-start)
+        case "$2" in check|update) ;; *) exit 1;; esac
+        nohup /system/bin/sh "$0" geo-worker "$2" </dev/null >>"$DATA_DIR/geo-worker.log" 2>&1 &
+        echo "$!"
+        ;;
+    update-geo) geo_worker update 0<>"$GEO_LOCK" ;;
     clear) with_lock cleanup ;;
     stop) with_lock stop_daemon ;;
 

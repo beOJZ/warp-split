@@ -15,7 +15,7 @@ ip() {
     case "$*" in
         "link show tun0") echo 'tun0: <UP,LOWER_UP>' ;;
         "link show wlan0") echo 'wlan0: <UP,LOWER_UP>' ;;
-        "route show table all") echo "default dev tun0 table $table"; echo "default dev wlan0 table 1024" ;;
+        "route show table all") echo "default dev tun0 table $table"; echo "default dev rmnet_data1 table 1017"; echo "default dev rmnet_data2 table 1018"; echo "default dev wlan0 table 1024" ;;
         "-6 route show table "*) echo "default dev tun0" ;;
         *) echo "ip $*" >> "$TRACE" ;;
     esac
@@ -24,7 +24,14 @@ cmd() {
     echo 'package:com.cloudflare.cloudflareoneagent uid:10340'
     echo 'package:com.android.vending uid:10114,1010114'
 }
+active=102
+sim=2
+settings() { echo "$sim"; }
 dumpsys() {
+    echo "Active default network: $active"
+    echo "NetworkAgentInfo{network{128} ni{MOBILE[NR] CONNECTED extra: ctnet} lp{{InterfaceName: rmnet_data1 LinkAddresses: []}} SubscriptionIds: {1}}"
+    echo "NetworkAgentInfo{network{127} ni{MOBILE[NR] CONNECTED extra: internet} lp{{InterfaceName: rmnet_data2 LinkAddresses: []}} SubscriptionIds: {2}}"
+    echo "NetworkAgentInfo{network{102} ni{WIFI CONNECTED extra: } lp{{InterfaceName: wlan0 LinkAddresses: []}}}"
     [ "$mock_pkg" != none ] || return 0
     echo "NetworkAgentInfo{network{104} ni{VPN CONNECTED extra: VPN:$mock_pkg} lp{{InterfaceName: $iface LinkAddresses: []}} OwnerUid: $uid }"
     if [ "$multi" = 1 ]; then echo 'NetworkAgentInfo{ni{VPN CONNECTED extra: VPN:other}'; fi
@@ -111,3 +118,22 @@ mock_pkg=none
 apply_once auto
 no_state
 echo 'PASS lock, stale directory, disconnected, foreign/similar/ambiguous VPN, UID, interface, bypass, global, reconnect, scoped cleanup'
+
+mock_pkg=$CF_PACKAGE
+mode=bypass_cn
+active=127
+apply_once auto
+grep -q '9901 fwmark .* lookup 1018' "$RULES" || fail 'second SIM'
+active=128
+apply_once auto
+if grep -q '9901 fwmark' "$RULES"; then fail 'handoff mismatch'; fi
+sim=1
+apply_once auto
+grep -q '9901 fwmark .* lookup 1017' "$RULES" || fail 'first SIM'
+active=102
+apply_once auto
+grep -q '9901 fwmark .* lookup 1024' "$RULES" || fail 'wifi recovery'
+active=333
+apply_once auto
+if grep -q '9901 fwmark' "$RULES"; then fail 'unknown active net'; fi
+echo "PASS dual SIM, reversed route order, mismatch, Wi-Fi recovery, missing network"

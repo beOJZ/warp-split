@@ -1,316 +1,83 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WARP Split v0.2</title>
-  <style>
-    :root {
-      --bg: #0f172a; --card: #1e293b; --inner: #0b1220; --text: #f1f5f9;
-      --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif;
-      background: var(--bg); color: var(--text); font-size: 14px;
-    }
-    h1 { font-size: 19px; margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; }
-    .badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #334155; }
-    .badge.ok { background: rgba(34,197,94,.2); color: var(--ok); }
-    .badge.off { background: rgba(239,68,68,.2); color: var(--danger); }
-    .card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .stat { background: var(--inner); padding: 10px; border-radius: 8px; }
-    .stat small { color: var(--muted); display: block; margin-bottom: 3px; font-size: 12px; }
-    .stat strong { font-size: 14px; color: var(--accent); }
-    .mode-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
-    .mode-btn {
-      padding: 12px 10px; border-radius: 10px; border: 2px solid #334155;
-      background: var(--inner); color: var(--muted); font-weight: 600; cursor: pointer; text-align: center;
-    }
-    .mode-btn.active { border-color: var(--accent); color: #fff; background: rgba(56,189,248,.15); }
-    .mode-btn small { display: block; font-weight: 400; font-size: 11px; margin-top: 3px; opacity: .85; }
-    .pill {
-      display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
-      padding: 6px 10px; border-radius: 8px; background: rgba(34,197,94,.12); color: var(--ok); margin-top: 10px;
-    }
-    label { display: block; color: var(--muted); margin: 10px 0 5px; font-weight: 600; font-size: 13px; }
-    input, textarea {
-      width: 100%; background: var(--inner); color: var(--text);
-      border: 1px solid #334155; border-radius: 8px; padding: 8px; font-family: monospace; font-size: 13px;
-    }
-    textarea { min-height: 54px; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-    button.act {
-      flex: 1; min-width: 100px; border: none; border-radius: 8px; padding: 10px 12px;
-      font-weight: 600; color: #fff; background: #0284c7; cursor: pointer;
-    }
-    button.secondary { background: #475569; }
-    button.warn { background: #b45309; }
-    button.danger { background: var(--danger); }
-    pre {
-      background: #020617; color: #cbd5e1; padding: 10px; border-radius: 8px;
-      overflow-x: auto; font-size: 11.5px; margin: 6px 0 0; white-space: pre-wrap; max-height: 220px;
-    }
-    .log-row { font-family: monospace; font-size: 11.5px; padding: 3px 0; border-bottom: 1px solid #1e293b; }
-    .tag-dir { color: var(--ok); font-weight: 700; }
-    .tag-zt { color: var(--warn); font-weight: 700; }
-    #toast { color: var(--ok); font-size: 13px; min-height: 18px; margin-top: 8px; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>WARP Split</title>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <h1>
-    <span>WARP Split <small style="color:var(--muted)">v0.2.1</small></span>
-    <span id="daemonBadge" class="badge">检测中...</span>
-  </h1>
-
-  <div class="card">
-    <div style="font-weight:600;color:var(--muted);font-size:13px">分流模式（GeoIP + GeoSite）</div>
-    <div class="mode-switch">
-      <div id="modeBypass" class="mode-btn" onclick="switchMode('bypass_cn')">
-        绕过大陆
-        <small>国内域名/IP 直连 + 大陆 DNS</small>
-      </div>
-      <div id="modeGlobal" class="mode-btn" onclick="switchMode('global')">
-        全局 Zero Trust
-        <small>全流量走隧道（零开销）</small>
-      </div>
-    </div>
-    <div class="pill">● 仅在 Cloudflare One 连接时接管流量和 Google Play</div>
-    <div class="row">
-      <button id="toggleBtn" class="act" onclick="toggleEnable()">停用服务</button>
-      <button class="act secondary" onclick="refreshStatus()">刷新状态</button>
-      <button class="act danger" onclick="emergencyClear()">紧急清理</button>
-    </div>
-    <div id="toast"></div>
-  </div>
-
-  <div class="card">
-    <div class="grid">
-      <div class="stat"><small>Cloudflare 路由表</small><strong id="vpnTable">-</strong></div>
-      <div class="stat"><small>物理直连路由表</small><strong id="directTable">-</strong></div>
-      <div class="stat"><small>GeoIP / GeoSite 规则</small><strong id="geoCounts">-</strong></div>
-      <div class="stat"><small>分流连接（直连 / 隧道）</small><strong id="connCounts">-</strong></div>
-    </div>
-    <div class="row">
-      <button class="act warn" onclick="updateGeo()">在线更新 GeoIP / GeoSite</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <label for="cnDns">大陆直连 DNS（绕过大陆模式解析国内域名）</label>
-    <input id="cnDns" type="text" placeholder="223.5.5.5:53,119.29.29.29:53" />
-
-    <label for="proxyDns">Zero Trust 隧道 DNS（解析国外域名）</label>
-    <input id="proxyDns" type="text" placeholder="1.1.1.1:53,8.8.8.8:53" />
-
-    <label for="customDirect">自定义额外直连域名（空格分隔，可选）</label>
-    <textarea id="customDirect" placeholder="例如: mycompany.com full:test.example.org"></textarea>
-
-    <label for="customProxy">自定义额外走 Zero Trust 域名（空格分隔，可选）</label>
-    <textarea id="customProxy" placeholder="例如: openai.com claude.ai"></textarea>
-
-    <div class="row">
-      <button class="act" onclick="saveConfig()">保存配置并立即生效</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <label>最近分流命中（绕过大陆实时记录）</label>
-    <div id="trafficLogs" style="background:#020617;padding:8px;border-radius:8px;max-height:200px;overflow-y:auto">暂无记录</div>
-    <label>当前生效策略路由</label>
-    <pre id="rulesBox">加载中...</pre>
-    <label>守护日志</label>
-    <pre id="logsBox">加载中...</pre>
-  </div>
-
-  <script>
-    const SCRIPT = "/data/adb/modules/warp_split/bin/warp-split.sh";
-    const CONF = "/data/adb/warp_split/warp_split.conf";
-    let state = { enabled: "1", mode: "bypass_cn" };
-
-    function ksuExec(cmd) {
-      return new Promise((resolve, reject) => {
-        if (typeof ksu === "undefined" || typeof ksu.exec !== "function") {
-          reject(new Error("请在 KernelSU Manager WebUI 中打开此页面"));
-          return;
-        }
-        const cb = "ksu_cb_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
-        window[cb] = (errno, stdout, stderr) => {
-          delete window[cb];
-          if (errno === 0) resolve(stdout || "");
-          else reject(new Error(stderr || ("Exit code: " + errno)));
-        };
-        ksu.exec(cmd, "{}", cb);
-      });
-    }
-
-    function showToast(msg, isErr) {
-      const el = document.getElementById("toast");
-      el.style.color = isErr ? "#ef4444" : "#22c55e";
-      el.textContent = msg;
-    }
-
-    function sanitizeDomains(raw) {
-      return raw.split(/[\s,]+/)
-        .map(s => s.trim())
-        .filter(s => /^[a-zA-Z0-9.:_-]+$/.test(s))
-        .join(" ");
-    }
-
-    function sanitizeDNS(raw) {
-      return raw.split(/[\s,]+/)
-        .map(s => s.trim())
-        .filter(s => /^[0-9a-fA-F.:\[\]]+$/.test(s))
-        .join(",");
-    }
-
-    function renderModeButtons() {
-      document.getElementById("modeBypass").className = "mode-btn" + (state.mode === "bypass_cn" ? " active" : "");
-      document.getElementById("modeGlobal").className = "mode-btn" + (state.mode === "global" ? " active" : "");
-    }
-
-    async function refreshStatus() {
-      try {
-        const out = await ksuExec(`/system/bin/sh "${SCRIPT}" status`);
-        const [head, r1 = ""] = out.split("---CORE_JSON---\n");
-        const [coreJsonStr, r2 = ""] = r1.split("---RULES_V4---\n");
-        const [v4, logs = ""] = r2.split("---LOGS---\n");
-
-        const kv = {};
-        head.split("\n").forEach(line => {
-          const idx = line.indexOf("=");
-          if (idx > 0) kv[line.slice(0, idx)] = line.slice(idx + 1).trim();
-        });
-
-        state.enabled = kv.ENABLED || "1";
-        state.mode = kv.MODE || "bypass_cn";
-        renderModeButtons();
-
-        const badge = document.getElementById("daemonBadge");
-        const waiting = kv.VPN_TABLE === "disconnected";
-        const ok = kv.DAEMON === "running" && state.enabled === "1" && !waiting &&
-          (state.mode === "global" || kv.CORE === "running");
-        badge.textContent = state.enabled !== "1" ? "已停用" :
-          kv.DAEMON !== "running" ? "守护进程未运行" :
-          waiting ? "等待 Cloudflare One 连接" : ok ? "运行中" : "核心未就绪";
-        badge.className = "badge " + (ok ? "ok" : "off");
-
-        document.getElementById("toggleBtn").textContent = state.enabled === "1" ? "停用服务" : "启用服务";
-        document.getElementById("vpnTable").textContent = waiting ? "未接管" : kv.VPN_TABLE || "-";
-        document.getElementById("directTable").textContent = kv.DIRECT_TABLE || "-";
-        document.getElementById("cnDns").value = kv.CN_DNS || "223.5.5.5:53,119.29.29.29:53";
-        document.getElementById("proxyDns").value = kv.PROXY_DNS || "1.1.1.1:53,8.8.8.8:53";
-        document.getElementById("customDirect").value = kv.CUSTOM_DIRECT_DOMAINS || "";
-        document.getElementById("customProxy").value = kv.CUSTOM_PROXY_DOMAINS || "";
-
-        let stats = {};
-        try { stats = JSON.parse(coreJsonStr.trim() || "{}"); } catch (_) {}
-        if (state.mode === "global") {
-          document.getElementById("geoCounts").textContent = "全局模式（已休眠）";
-          document.getElementById("connCounts").textContent = "原生隧道直通";
-        } else {
-          document.getElementById("geoCounts").textContent = `${stats.geoip_count || 0} IP / ${stats.geosite_count || 0} 域名`;
-          document.getElementById("connCounts").textContent = `${stats.direct_conns || 0} 直连 / ${stats.proxy_conns || 0} 隧道`;
-        }
-
-        const tbox = document.getElementById("trafficLogs");
-        const rlogs = stats.recent_logs || [];
-        if (rlogs.length === 0) {
-          tbox.textContent = state.mode === "global" ? "全局模式不经过 TPROXY 拦截" : "暂无连接记录";
-        } else {
-          tbox.innerHTML = rlogs.slice(0, 20).map(item => {
-            const cls = item.action === "DIRECT" ? "tag-dir" : "tag-zt";
-            const host = item.domain ? `${item.domain} (${item.target})` : item.target;
-            return `<div class="log-row">[${item.time}] <span class="${cls}">${item.action}</span> ${item.proto} ${host} <span style="color:#64748b">(${item.reason})</span></div>`;
-          }).join("");
-        }
-
-        document.getElementById("rulesBox").textContent = v4.trim() || "(无)";
-        document.getElementById("logsBox").textContent = logs.trim() || "(暂无日志)";
-      } catch (e) {
-        showToast(e.message, true);
-      }
-    }
-
-    async function writeAndReload(nextEnabled, nextMode) {
-      const cnDns = sanitizeDNS(document.getElementById("cnDns").value) || "223.5.5.5:53,119.29.29.29:53";
-      const proxyDns = sanitizeDNS(document.getElementById("proxyDns").value) || "1.1.1.1:53,8.8.8.8:53";
-      const cDir = sanitizeDomains(document.getElementById("customDirect").value);
-      const cPrx = sanitizeDomains(document.getElementById("customProxy").value);
-
-      const content = [
-        `ENABLED=${nextEnabled}`,
-        `MODE="${nextMode}"`,
-        `FIX_GOOGLE_PLAY=1`,
-        `PLAY_STORE_PKG="com.android.vending"`,
-        `POLL_INTERVAL=3`,
-        `VPN_IFACE="tun0"`,
-        `TPROXY_PORT=7894`,
-        `DNS_PORT=1053`,
-        `CN_DNS="${cnDns}"`,
-        `PROXY_DNS="${proxyDns}"`,
-        `CUSTOM_DIRECT_DOMAINS="${cDir}"`,
-        `CUSTOM_PROXY_DOMAINS="${cPrx}"`
-      ].join("\n");
-
-      const cmd = `cat <<'EOF' > "${CONF}"\n${content}\nEOF\n/system/bin/sh "${SCRIPT}" reload`;
-      await ksuExec(cmd);
-      await refreshStatus();
-    }
-
-    async function switchMode(newMode) {
-      try {
-        showToast("正在切换模式...");
-        await writeAndReload(state.enabled, newMode);
-        showToast(newMode === "bypass_cn" ? "已切换为：绕过大陆" : "已切换为：全局 Zero Trust");
-      } catch (e) {
-        showToast("切换失败: " + e.message, true);
-      }
-    }
-
-    async function saveConfig() {
-      try {
-        showToast("正在保存并重载...");
-        await writeAndReload(state.enabled, state.mode);
-        showToast("配置已保存并立即生效");
-      } catch (e) {
-        showToast("保存失败: " + e.message, true);
-      }
-    }
-
-    async function toggleEnable() {
-      try {
-        const nextVal = state.enabled === "1" ? "0" : "1";
-        await writeAndReload(nextVal, state.mode);
-        showToast(nextVal === "1" ? "已启用服务" : "已停用服务并清理规则");
-      } catch (e) {
-        showToast("操作失败: " + e.message, true);
-      }
-    }
-
-    async function updateGeo() {
-      try {
-        showToast("正在下载最新 GeoIP / GeoSite，请稍候...");
-        const res = await ksuExec(`/system/bin/sh "${SCRIPT}" update-geo`);
-        await refreshStatus();
-        showToast(res.includes("OK") ? "GeoIP / GeoSite 已更新并重载" : "更新失败，请检查网络", !res.includes("OK"));
-      } catch (e) {
-        showToast("更新失败: " + e.message, true);
-      }
-    }
-
-    async function emergencyClear() {
-      try {
-        await ksuExec(`/system/bin/sh "${SCRIPT}" clear`);
-        await refreshStatus();
-        showToast("已紧急清理所有自定义路由与拦截规则");
-      } catch (e) {
-        showToast("清理失败: " + e.message, true);
-      }
-    }
-
-    refreshStatus();
-  </script>
-</body>
-</html>
+<header><svg class="brand" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="currentColor"/><path d="M10 27v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5M10 9v3m10 13h5" stroke="var(--onAccent)" stroke-width="3" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
+<h1>WARP Split</h1><span id="version">v0.3.0</span><button id="refresh" class="icon" aria-label="刷新状态" data-icon="refresh"></button></header>
+<main>
+<section id="home">
+<div id="hero" class="hero">
+<div class="line"><span class="caption">Cloudflare One</span><button id="toggle" role="switch" aria-checked="false" aria-label="启用模块" disabled></button></div>
+<h2 id="health">正在读取状态</h2>
+<p id="detail">等待 KernelSU 返回网络信息</p>
+<svg viewBox="0 0 154 82" aria-hidden="true" class="route">
+<g stroke="currentColor" stroke-width="3" fill="none"><path d="M13 42H47C84 42 70 13 105 13H141"/><path d="M48 42C84 42 70 70 105 70H141" stroke-dasharray="5 4"/></g>
+<g fill="var(--hero)" stroke="currentColor" stroke-width="4"><circle cx="13" cy="42" r="7"/><circle cx="48" cy="42" r="5"/><circle cx="140" cy="13" r="8"/><circle cx="140" cy="70" r="8"/></g></svg>
+</div>
+<h3>分流模式</h3>
+<div class="card choices">
+<button data-mode="bypass_cn" aria-pressed="false" disabled><i data-icon="fork"></i><span>绕过中国大陆<small>大陆和局域网直连，其他流量走隧道</small></span><b></b></button>
+<button data-mode="global" aria-pressed="false" disabled><i data-icon="globe"></i><span>全局 Zero Trust<small>使用官方隧道，保留 Play 商店修复</small></span><b></b></button>
+</div>
+<h3>当前网络</h3>
+<div class="card pair">
+<div><i data-icon="wifi"></i><small>直连接口</small><strong id="iface">—</strong><small id="direct">—</small></div>
+<div><i data-icon="shield"></i><small>隧道接口</small><strong id="tun">—</strong><small id="vpn">—</small></div>
+</div>
+<h3>本次核心运行统计</h3>
+<div class="card counters">
+<div class="line"><span>直连 <strong id="dc">—</strong></span><span>隧道 <strong id="pc">—</strong></span></div>
+<div id="bar"><div></div></div>
+<div class="line"><small>DNS 直连 / 隧道</small><span id="dnsNum">—</span></div>
+</div>
+<p id="foot" class="note"></p>
+</section>
+<section id="db" hidden>
+<h2>规则库</h2><p class="desc">分别检查两个文件的 SHA-256，仅下载有变化的规则库。</p>
+<div id="dbCards"></div>
+<div class="card update">
+<div class="line"><strong id="phase">尚未检查</strong><span id="percent"></span></div>
+<progress id="progress" max="100" hidden></progress>
+<small id="bytes"></small><small id="lastCheck"></small>
+<div class="actions"><button id="check" class="tint">检查版本</button><button id="update" class="primary">更新规则库</button></div>
+</div>
+<p class="note">来源 · Loyalsoldier / v2ray-rules-dat<br>发布日期按手机所在时区显示。旧文件无法确认发行版时显示本地文件日期。</p>
+</section>
+<section id="log" hidden>
+<h2>活动记录</h2><p class="desc">最近 20 条连接 · 页面打开时自动刷新</p>
+<div id="traffic" class="card"></div>
+<details class="card"><summary>守护进程日志</summary><pre id="daemonLogs"></pre></details>
+<details class="card"><summary>IPv4 策略路由</summary><pre id="rules"></pre></details>
+</section>
+<section id="prefs" hidden>
+<h2>设置</h2>
+<h3>DNS 服务器</h3>
+<div class="card fields">
+<label>大陆直连<input id="CN_DNS" spellcheck="false" placeholder="223.5.5.5:53,119.29.29.29:53"></label>
+<label>Zero Trust 隧道<input id="PROXY_DNS" spellcheck="false" placeholder="1.1.1.1:53,8.8.8.8:53"></label>
+<small>用逗号分隔多个服务器，IPv6 地址加方括号。</small></div>
+<h3>自定义域名</h3><div class="card fields">
+<label>强制直连<textarea id="CUSTOM_DIRECT_DOMAINS" rows="2" spellcheck="false" placeholder="example.cn full:shop.example.cn"></textarea></label>
+<label>强制走隧道<textarea id="CUSTOM_PROXY_DOMAINS" rows="2" spellcheck="false" placeholder="example.org"></textarea></label>
+<small>每行一个域名，也可以用空格分隔。</small>
+<button id="save" class="primary" disabled>保存并应用</button>
+</div>
+<button id="clear" class="danger">停用并清理模块规则</button>
+<p class="note">仅在官方 Cloudflare One 连接时启用。切换 VPN 后守护进程待机，不接管其他 VPN。</p>
+</section>
+</main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<nav aria-label="主导航">
+<button data-page="home" aria-current="page"><i data-icon="home"></i>概览</button>
+<button data-page="db"><i data-icon="db"></i>规则库</button>
+<button data-page="log"><i data-icon="pulse"></i>记录</button>
+<button data-page="prefs"><i data-icon="settings"></i>设置</button>
+</nav>
+<script src="app.js"></script>
+</body></html>

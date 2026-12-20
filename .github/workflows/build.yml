@@ -1,4 +1,4 @@
-name: Build WARP Split v0.2 KernelSU Module
+name: Build WARP Split KernelSU Module
 
 on:
   push:
@@ -34,7 +34,8 @@ jobs:
           GOOS: linux
           GOARCH: arm64
         run: |
-          go build -trimpath -ldflags="-s -w" -o ../module/bin/warp-split-core ./cmd/warp-split-core
+          VERSION="$(sed -n 's/^version=//p' ../module/module.prop | tr -d '\r')"
+          go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o ../module/bin/warp-split-core ./cmd/warp-split-core
           file ../module/bin/warp-split-core
           ls -lh ../module/bin/warp-split-core
 

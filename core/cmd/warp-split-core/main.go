@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -17,7 +18,13 @@ import (
 	"warp-split-core/internal/tproxy"
 )
 
+// Release builds inject the version from module.prop.
+var version = "dev"
+
 func main() {
+	action := flag.String("geo-action", "", "check or update databases without starting the proxy")
+	dir := flag.String("geo-dir", "/data/adb/warp_split/data", "database storage")
+	showVersion := flag.Bool("version", false, "print core version")
 	mode := flag.String("mode", "bypass_cn", "routing mode: bypass_cn or global")
 	tproxyPort := flag.String("tproxy-port", "7894", "TPROXY listen port")
 	dnsPort := flag.String("dns-port", "1053", "Split DNS listen port")
@@ -30,8 +37,21 @@ func main() {
 	customProxy := flag.String("custom-proxy", "", "Custom Zero Trust domains")
 	flag.Parse()
 
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
+	if *action != "" {
+		if *action != "check" && *action != "update" {
+			log.Fatal("invalid geo-action")
+		}
+		if err := syncGeo(*dir, *action == "update", fetch, validateDB); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	log.SetFlags(log.LstdFlags)
-	log.Printf("WARP Split Core v0.2.0 starting (mode=%s, tproxy=:%s, dns=:%s)", *mode, *tproxyPort, *dnsPort)
+	log.Printf("WARP Split Core %s starting (mode=%s, tproxy=:%s, dns=:%s)", version, *mode, *tproxyPort, *dnsPort)
 
 	geoIPMatcher, err := geo.LoadGeoIP(*geoipPath, []string{"cn", "private"})
 	if err != nil {
