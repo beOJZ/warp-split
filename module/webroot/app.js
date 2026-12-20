@@ -269,6 +269,17 @@ function telemetry(){
  text('uptime',live?[Math.floor(t/3600),Math.floor(t/60)%60,t%60].map(x=>String(x).padStart(2,'0')).join(':'):'—');
  text('memory',live&&stats.rss?volume(stats.rss):'—');
  text('cacheSize',live?count(stats.cache_size)+' 条':'—');
+ const udp=live&&stats.udp;
+ const pair=(a,b)=>count(a)+' / '+count(b);
+ text('udpLive',udp?count(udp.active):'—');
+ text('udpFamily',udp?pair(udp.active-udp.v6,udp.v6):'—');
+ text('udpPackets',udp?pair(udp.sent,udp.received):'—');
+ text('udpRecovered',udp?count(udp.recovered):'—');
+ text('udpExpired',udp?count(udp.expired):'—');
+ text('udpFaults',udp?pair(udp.dropped,udp.errors):'—');
+ const compat=kv.QUIC_COMPAT==='1';
+ if(!writing)$('quicCompat').checked=compat;
+ text('quicState',!compat?'已关闭 · 保留 QUIC':kv.QUIC_ACTIVE==='1'?'已生效 · Chrome 优先使用 TCP':'已开启 · 尚未生效');
  for(const id of ['flush','resetStats','erase'])$(id).disabled=!live||writing;
  $('logging').checked=live?stats.logging!==false:kv.ACCESS_LOG!=='0';
  $('logging').disabled=writing||!kv.MODE;
@@ -297,11 +308,12 @@ async function maintain(op,msg){
 }
 $('flush').onclick=()=>maintain('clear-cache','DNS 映射已清空');
 $('erase').onclick=()=>maintain('clear-logs','访问记录已清空');
-$('resetStats').onclick=()=>maintain('reset-stats','流量与命中统计已重置');
+$('resetStats').onclick=()=>maintain('reset-stats','流量、命中和 UDP 统计已重置');
+$('quicCompat').onchange=()=>save({QUIC_COMPAT:$('quicCompat').checked?'1':'0'});
 $('logging').onchange=()=>save({ACCESS_LOG:$('logging').checked?'1':'0'});
 $('reloadGeo').onclick=()=>maintain('reload-geo','本地规则已重新加载');
 function controls(){
- for(const e of [...modes,$('logging'),$('toggle'),$('save'),$('saveDNS'),$('clear')])e.disabled=writing||!kv.MODE;
+ for(const e of [...modes,$('quicCompat'),$('logging'),$('toggle'),$('save'),$('saveDNS'),$('clear')])e.disabled=writing||!kv.MODE;
 }
 function render(){
  const enabled=kv.ENABLED==='1',connected=kv.VPN_TABLE&&kv.VPN_TABLE!=='disconnected',global=kv.MODE==='global';
@@ -312,7 +324,7 @@ function render(){
  text('detail',active?(global?'使用官方隧道':'大陆直连 · 其他走隧道'):!enabled?'已停止接管流量':!connected?'连接 Cloudflare One 后自动生效':!physical?'出口切换中，暂停直连':'请查看守护进程日志');
  $('toggle').setAttribute('aria-checked',String(enabled));
  modes.forEach(e=>e.setAttribute('aria-pressed',String(kv.MODE===e.dataset.mode)));
- text('version',kv.VERSION||'v0.5.0');
+ text('version',kv.VERSION||'v0.5.1');
  $('iface').parentElement.querySelector('i').innerHTML=icon(/^rmnet|^ccmni/.test(kv.DIRECT_IFACE)?'cell':'wifi');
  text('iface',kv.DIRECT_IFACE||'—');text('direct',physical?'路由表 '+kv.DIRECT_TABLE:'未识别默认网络');
  const mobile=/^(rmnet|ccmni|pdp|wwan)/.test(kv.DIRECT_IFACE);
@@ -372,7 +384,7 @@ async function save(changes){
  try{
   // Values are validated against a restricted alphabet, never interpolated from logs.
   const edits=Object.entries(changes).map(([key,value])=>{
-   if(![...fields,'MODE','ENABLED','ACCESS_LOG','AUTO_DIRECT','AUTO_PROXY'].includes(key)||!/^[a-zA-Z0-9.,:_\[\] -]*$/.test(value))throw Error('配置含不支持的字符');
+   if(![...fields,'MODE','ENABLED','QUIC_COMPAT','ACCESS_LOG','AUTO_DIRECT','AUTO_PROXY'].includes(key)||!/^[a-zA-Z0-9.,:_\[\] -]*$/.test(value))throw Error('配置含不支持的字符');
    return "-e 's|^"+key+"=.*|"+key+'="'+value+'"|' + "'";
   });
   if(Object.values(changes).some(v=>v.length>8192))throw Error('单项配置不能超过 8192 个字符');
@@ -380,7 +392,7 @@ async function save(changes){
    const c=changes;
    await exec("/data/adb/modules/warp_split/bin/warp-split-core -ctl validate -cn-dns '"+c.CN_DNS+"' -proxy-dns '"+c.PROXY_DNS+"' -custom-direct '"+c.CUSTOM_DIRECT_DOMAINS+"' -custom-proxy '"+c.CUSTOM_PROXY_DOMAINS+"'");
   }
-  const add=['ACCESS_LOG','AUTO_DIRECT','AUTO_PROXY'].filter(k=>changes[k]!==undefined)
+  const add=['QUIC_COMPAT','ACCESS_LOG','AUTO_DIRECT','AUTO_PROXY'].filter(k=>changes[k]!==undefined)
     .map(k=>"grep -q '^"+k+"=' \"$t\" || printf '\\n"+k+"="+changes[k]+"\\n' >> \"$t\"; ").join('');
   await exec('set -e; umask 077; f='+conf+'; t=$(mktemp "$f.XXXXXX"); sed '+edits.join(' ')+' "$f" > "$t"; '+add+'mv "$t" "$f"; /system/bin/sh '+script+' reload');
   if(changes.CN_DNS)editing=false;

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"time"
 	"warp-split-core/internal/geo"
 	"warp-split-core/internal/router"
+	"warp-split-core/internal/tproxy"
 )
 
 func fixture(t *testing.T) (*manager, policy) {
@@ -143,5 +146,32 @@ func TestPrivateSocket(t *testing.T) {
 	}
 	if _, e := m.listen(path); e == nil {
 		t.Fatal("regular file replaced")
+	}
+}
+
+func TestUDPStatusIdentity(t *testing.T) {
+	m, _ := fixture(t)
+	m.udp = tproxy.NewUDPServer(m.rt)
+	defer m.udp.Close()
+	for _, op := range []string{"status", "logs", "reset-stats"} {
+		client, server := net.Pipe()
+		go m.serve(server)
+		if err := json.NewEncoder(client).Encode(request{Op: op}); err != nil {
+			t.Fatal(err)
+		}
+		var resp response
+		if err := json.NewDecoder(client).Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		client.Close()
+		if resp.Error != "" {
+			t.Fatal(resp.Error)
+		}
+		if op != "reset-stats" {
+			st := resp.Snapshot
+			if st == nil || st.PID != os.Getpid() || st.Version != version || st.UDP == nil || st.UDP.Active != 0 {
+				t.Fatalf("%+v", st)
+			}
+		}
 	}
 }

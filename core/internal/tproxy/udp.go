@@ -1,10 +1,12 @@
 package tproxy
 
 import (
+	"errors"
 	"log"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"warp-split-core/internal/router"
@@ -14,16 +16,33 @@ type udpSession struct {
 	action    router.Action
 	upstream  net.Conn
 	replyConn *net.UDPConn
-	lastSeen  int64
+	lastSeen  time.Time
+	v6        bool
+}
+
+const udpIdle = 60 * time.Second
+
+type UDPStats struct {
+	Active    int    `json:"active"`
+	V6        int    `json:"v6"`
+	Sent      uint64 `json:"sent"`
+	Received  uint64 `json:"received"`
+	Recovered uint64 `json:"recovered"`
+	Dropped   uint64 `json:"dropped"`
+	Errors    uint64 `json:"errors"`
+	Expired   uint64 `json:"expired"`
 }
 
 type UDPServer struct {
-	router   *router.Router
-	conns    []*net.UDPConn
-	mu       sync.Mutex
-	sessions map[string]*udpSession
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	closed                     bool
+	sent, received, recovered  atomic.Uint64
+	dropped, failures, expired atomic.Uint64
+	router                     *router.Router
+	conns                      []*net.UDPConn
+	mu                         sync.Mutex
+	sessions                   map[string]*udpSession
+	stopCh                     chan struct{}
+	wg                         sync.WaitGroup
 }
 
 func NewUDPServer(r *router.Router) *UDPServer {
@@ -59,14 +78,21 @@ func (s *UDPServer) Start(addrV4, addrV6 string) error {
 }
 
 func (s *UDPServer) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.wg.Wait()
+		return
+	}
+	s.closed = true
 	close(s.stopCh)
+	s.mu.Unlock()
 	for _, c := range s.conns {
 		_ = c.Close()
 	}
 	s.mu.Lock()
 	for k, sess := range s.sessions {
-		_ = sess.upstream.Close()
-		_ = sess.replyConn.Close()
+		sess.close()
 		delete(s.sessions, k)
 	}
 	s.mu.Unlock()
@@ -80,28 +106,32 @@ func (s *UDPServer) serve(uc *net.UDPConn) {
 	for {
 		n, oobn, _, clientAddr, err := uc.ReadMsgUDP(buf, oob)
 		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				s.failures.Add(1)
+				log.Printf("[UDP] listener: %v", err)
+			}
 			return
 		}
 		origDst, err := ParseOrigDst(oob[:oobn])
 		if err != nil {
+			s.dropped.Add(1)
 			continue
 		}
-		payload := make([]byte, n)
-		copy(payload, buf[:n])
-		s.forwardPacket(clientAddr, origDst, payload)
+		s.forwardPacket(clientAddr, origDst, buf[:n])
 	}
 }
 
 func (s *UDPServer) forwardPacket(clientAddr, origDst *net.UDPAddr, payload []byte) {
 	dstIP, ok := netip.AddrFromSlice(origDst.IP)
 	if !ok {
+		s.dropped.Add(1)
 		return
 	}
 	dstIP = dstIP.Unmap()
 	target := netip.AddrPortFrom(dstIP, uint16(origDst.Port)).String()
 	key := clientAddr.String() + "->" + target
 
-	now := time.Now().Unix()
+	now := time.Now()
 	s.mu.Lock()
 	sess, exists := s.sessions[key]
 	if exists {
@@ -115,7 +145,6 @@ func (s *UDPServer) forwardPacket(clientAddr, origDst *net.UDPAddr, payload []by
 		if dec.Action == router.ActionDirect {
 			mark = MarkDirect
 		}
-		s.router.RecordConn("UDP", target, dec)
 
 		netw := "udp6"
 		if dstIP.Is4() {
@@ -123,90 +152,170 @@ func (s *UDPServer) forwardPacket(clientAddr, origDst *net.UDPAddr, payload []by
 		}
 		up, err := DialUDPMarked(netw, target, mark)
 		if err != nil {
+			s.reject()
 			return
 		}
 		rep, err := DialTransparentUDPReply(origDst, clientAddr)
 		if err != nil {
+			s.reject()
 			_ = up.Close()
 			return
 		}
 
-		sess = &udpSession{action: dec.Action,
+		sess = &udpSession{
+			action:    dec.Action,
 			upstream:  up,
 			replyConn: rep,
 			lastSeen:  now,
+			v6:        dstIP.Is6(),
 		}
 		s.mu.Lock()
-		if prev, dup := s.sessions[key]; dup {
-			_ = up.Close()
-			_ = rep.Close()
+		if s.closed {
+			s.mu.Unlock()
+			sess.close()
+			return
+		}
+		if prev := s.sessions[key]; prev != nil {
+			sess.close()
 			sess = prev
 			sess.lastSeen = now
 		} else {
 			s.sessions[key] = sess
-			go s.readUpstream(key, sess)
+			s.router.RecordConn("UDP", target, dec)
+			// Send the first datagram before draining the connected socket.
+			s.wg.Add(2)
+			s.mu.Unlock()
+			s.send(key, sess, payload, true)
+			go s.pump(key, sess, true)
+			go s.pump(key, sess, false)
+			return
 		}
 		s.mu.Unlock()
 	}
-
-	n, _ := sess.upstream.Write(payload)
-	s.router.RecordBytes(sess.action, n)
+	s.send(key, sess, payload, true)
 }
 
-func (s *UDPServer) readUpstream(key string, sess *udpSession) {
+func (s *UDPServer) reject() { s.failures.Add(1); s.dropped.Add(1) }
+
+func (s *UDPServer) send(key string, sess *udpSession, packet []byte, upload bool) bool {
+	dst, counter := sess.upstream, &s.sent
+	if !upload {
+		dst, counter = sess.replyConn, &s.received
+	}
+	n, err := dst.Write(packet)
+	if err != nil || n != len(packet) {
+		if s.deleteSession(key, sess) {
+			s.reject()
+		}
+		return false
+	}
+	counter.Add(1)
+	s.router.RecordBytes(sess.action, n)
+	return true
+}
+
+// Linux TPROXY may select the connected transparent socket for later
+// datagrams in this flow. Both ingress paths must share one marked upstream.
+func (s *UDPServer) pump(key string, sess *udpSession, upload bool) {
+	defer s.wg.Done()
+	src := sess.upstream
+	if upload {
+		src = sess.replyConn
+	}
 	buf := make([]byte, 65535)
 	for {
-		_ = sess.upstream.SetReadDeadline(time.Now().Add(65 * time.Second))
-		n, err := sess.upstream.Read(buf)
+		n, err := src.Read(buf)
 		if err != nil {
-			s.deleteSession(key, sess)
+			if s.deleteSession(key, sess) {
+				s.failures.Add(1)
+			}
 			return
 		}
 		s.mu.Lock()
-		sess.lastSeen = time.Now().Unix()
-		s.mu.Unlock()
-		written, err := sess.replyConn.Write(buf[:n])
-		s.router.RecordBytes(sess.action, written)
-		if err != nil {
-			s.deleteSession(key, sess)
+		if s.sessions[key] != sess {
+			s.mu.Unlock()
 			return
+		}
+		sess.lastSeen = time.Now()
+		s.mu.Unlock()
+		if !s.send(key, sess, buf[:n], upload) {
+			return
+		}
+		if upload {
+			s.recovered.Add(1)
 		}
 	}
 }
 
-func (s *UDPServer) deleteSession(key string, target *udpSession) {
+func (sess *udpSession) close() {
+	_ = sess.upstream.Close()
+	_ = sess.replyConn.Close()
+}
+
+func (s *UDPServer) deleteSession(key string, target *udpSession) bool {
 	s.mu.Lock()
-	if cur, ok := s.sessions[key]; ok && cur == target {
-		delete(s.sessions, key)
+	if s.sessions[key] != target {
+		s.mu.Unlock()
+		return false
 	}
+	delete(s.sessions, key)
 	s.mu.Unlock()
-	_ = target.upstream.Close()
-	_ = target.replyConn.Close()
+	target.close()
+	return true
 }
 
 func (s *UDPServer) reapLoop() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.stopCh:
 			return
-		case <-ticker.C:
-			cutoff := time.Now().Unix() - 60
-			var expired []*udpSession
-			s.mu.Lock()
-			for k, sess := range s.sessions {
-				if sess.lastSeen < cutoff {
-					expired = append(expired, sess)
-					delete(s.sessions, k)
-				}
-			}
-			s.mu.Unlock()
-			for _, sess := range expired {
-				_ = sess.upstream.Close()
-				_ = sess.replyConn.Close()
-			}
+		case now := <-ticker.C:
+			s.reap(now)
 		}
+	}
+}
+
+func (s *UDPServer) reap(now time.Time) {
+	var expired []*udpSession
+	s.mu.Lock()
+	for k, sess := range s.sessions {
+		if now.Sub(sess.lastSeen) >= udpIdle {
+			expired = append(expired, sess)
+			delete(s.sessions, k)
+		}
+	}
+	s.mu.Unlock()
+	for _, sess := range expired {
+		sess.close()
+		s.expired.Add(1)
+	}
+}
+
+func (s *UDPServer) Stats() UDPStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := UDPStats{
+		Active:    len(s.sessions),
+		Sent:      s.sent.Load(),
+		Received:  s.received.Load(),
+		Recovered: s.recovered.Load(),
+		Dropped:   s.dropped.Load(),
+		Errors:    s.failures.Load(),
+		Expired:   s.expired.Load(),
+	}
+	for _, sess := range s.sessions {
+		if sess.v6 {
+			st.V6++
+		}
+	}
+	return st
+}
+
+func (s *UDPServer) ResetStats() {
+	for _, c := range []*atomic.Uint64{&s.sent, &s.received, &s.recovered, &s.dropped, &s.failures, &s.expired} {
+		c.Store(0)
 	}
 }

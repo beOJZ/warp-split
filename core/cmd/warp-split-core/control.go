@@ -17,6 +17,7 @@ import (
 	"warp-split-core/internal/dns"
 	"warp-split-core/internal/geo"
 	"warp-split-core/internal/router"
+	"warp-split-core/internal/tproxy"
 )
 
 type policy struct {
@@ -30,9 +31,11 @@ type request struct {
 }
 type snapshot struct {
 	router.Stats
-	Uptime int64  `json:"uptime"`
-	RSS    uint64 `json:"rss"`
-	PID    int    `json:"pid"`
+	UDP     *tproxy.UDPStats `json:"udp,omitempty"`
+	Version string           `json:"version"`
+	Uptime  int64            `json:"uptime"`
+	RSS     uint64           `json:"rss"`
+	PID     int              `json:"pid"`
 }
 type response struct {
 	DNS      *dns.Report
@@ -40,6 +43,7 @@ type response struct {
 	Snapshot *snapshot
 }
 type manager struct {
+	udp              *tproxy.UDPServer
 	dns              *dns.Server
 	rt               *router.Router
 	ipPath, sitePath string
@@ -154,6 +158,9 @@ func (m *manager) change(q request) error {
 		m.rt.ClearLogs()
 	case "reset-stats":
 		m.rt.ResetStats()
+		if m.udp != nil {
+			m.udp.ResetStats()
+		}
 	default:
 		return errors.New("unknown command")
 	}
@@ -178,7 +185,11 @@ func (m *manager) serve(c net.Conn) {
 		report := m.dns.Report()
 		reply.DNS = &report
 	} else if q.Op == "status" || q.Op == "logs" {
-		reply.Snapshot = &snapshot{m.rt.GetStats(q.Op == "logs"), int64(time.Since(m.started).Seconds()), rss(), os.Getpid()}
+		reply.Snapshot = &snapshot{Stats: m.rt.GetStats(q.Op == "logs"), Uptime: int64(time.Since(m.started).Seconds()), RSS: rss(), PID: os.Getpid(), Version: version}
+		if m.udp != nil {
+			u := m.udp.Stats()
+			reply.Snapshot.UDP = &u
+		}
 	} else if err := m.change(q); err != nil {
 		reply.Error = err.Error()
 	}

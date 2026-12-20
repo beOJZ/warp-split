@@ -20,6 +20,41 @@ rm -f "$CONF_FILE"
 echo 'PASS DNS migration and explicit overrides'
 fail() { echo "FAIL: $*" >&2; exit 1; }
 TRACE="$DATA_DIR/trace"
+pidof() { :; }
+(
+    VERSION=v0.5.1
+    control() { echo "$reply"; }
+    reply='{"pid":123,"version":"v0.5.1","uptime":0}'
+    ready_core 123 || fail "correct core rejected"
+    ready_core 12 && fail "pid prefix"
+    reply='{"version":"v0.5.0","pid":123,"uptime":30}'
+    ready_core 123 && fail "stale version"
+    reply='{"version":"v0.5.1","pid":123,"uptime":0}'
+    ready_core 123 || fail "current version"
+    daemon_alive() { [ "$1" = 42 ]; }
+    kill() { echo "$*" >> "$TRACE"; }
+    cleanup() { :; }
+    echo 42 > "$PID_FILE"
+    echo "42 v0.5.1" > "$DAEMON_ID"
+    register_daemon && fail "duplicate daemon"
+    [ ! -s "$TRACE" ] || fail "killed current daemon"
+    echo "42 v0.5.0" > "$DAEMON_ID"
+    register_daemon || fail "no takeover"
+    grep -qx 42 "$TRACE" || fail "wrong takeover"
+    rm -f "$TRACE" "$PID_FILE" "$DAEMON_ID"
+) || exit 1
+echo 'PASS core PID, version, daemon handover'
+(
+    pidof() { echo '42 43 44'; }
+    owned_core() { [ "$1" = 42 ] && [ ! -s "$TRACE" ]; }
+    kill() { echo "$1" >> "$TRACE"; }
+    echo 43 > "$CORE_PID_FILE"
+    stop_core && stop_orphans || fail "orphan cleanup"
+    [ "$(cat "$TRACE")" = 42 ] || fail "foreign PID signalled"
+    rm -f "$TRACE"
+) || exit 1
+echo 'PASS stale pid file and scoped orphan recovery'
+
 ip() {
     case "$*" in
         "link show tun0") echo 'tun0: <UP,LOWER_UP>' ;;
@@ -30,6 +65,7 @@ ip() {
     esac
 }
 cmd() {
+    echo 'package:com.android.chrome uid:10370'
     echo 'package:com.cloudflare.cloudflareoneagent uid:10340'
     echo 'package:com.android.vending uid:10114,1010114'
 }
@@ -111,8 +147,18 @@ grep -q 'core-start' "$TRACE" || fail core
 grep -q 'WARP_SPLIT_OUT' "$TRACE" || fail firewall
 apply_once auto
 [ "$(grep -c core-start "$TRACE")" = 1 ] || fail "unstable"
+grep -q 'OUTPUT 1 .*WARP_SPLIT_QUIC' "$TRACE" && fail "disabled QUIC"
+QUIC_COMPAT=1
+apply_once auto || fail compat
+apply_once auto || fail idempotent
+[ "$(grep -c 'OUTPUT 1 .*--dport 443 -j WARP_SPLIT_QUIC' "$TRACE")" = 2 ] || fail "dual-stack compat"
+[ "$(grep -c 'WARP_SPLIT_QUIC -m owner --uid-owner 10370 -j REJECT' "$TRACE")" = 2 ] || fail "Chrome owner"
+[ "$(grep -c core-start "$TRACE")" = 1 ] || fail "compat restarted core"
 mock_pkg=com.other.vpn
 apply_once auto
+[ ! -f "$QUIC_STATE" ] || fail "compat leaked"
+QUIC_COMPAT=0
+echo "PASS QUIC default, Chrome fallback, VPN cleanup"
 no_state
 grep -q 'ip -6 rule del pref 10000 uidrange 10114-10114 lookup 1083' "$TRACE" || fail "IPv6 cleanup"
 grep -q 'ip -4 rule del pref 10000 uidrange 10114-10114 lookup 1083' "$TRACE" || fail "IPv4 cleanup"

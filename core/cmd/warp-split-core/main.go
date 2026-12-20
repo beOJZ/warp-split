@@ -111,7 +111,7 @@ func main() {
 	}
 	defer udpSrv.Close()
 
-	mgr := &manager{rt: rt, dns: dnsSrv, ipPath: *geoipPath, sitePath: *geositePath, started: time.Now()}
+	mgr := &manager{udp: udpSrv, rt: rt, dns: dnsSrv, ipPath: *geoipPath, sitePath: *geositePath, started: time.Now()}
 	listener, err := mgr.listen(*socket)
 	if err != nil {
 		log.Fatal(err)

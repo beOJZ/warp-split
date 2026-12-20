@@ -9,7 +9,7 @@
 </head>
 <body>
 <header><svg class="brand" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="12" fill="currentColor"/><path d="M10 27v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5M10 9v3m10 13h5" stroke="var(--onAccent)" stroke-width="3" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
-<h1>WARP Split</h1><span id="version">v0.5.0</span><button id="refresh" class="icon" aria-label="刷新状态" data-icon="refresh"></button></header>
+<h1>WARP Split</h1><span id="version">v0.5.1</span><button id="refresh" class="icon" aria-label="刷新状态" data-icon="refresh"></button></header>
 <main>
 <section id="home">
 <div id="hero" class="hero">
@@ -49,6 +49,16 @@
 <div class="line"><small>DNS 映射</small><span id="cacheSize">—</span></div>
 <div class="actions"><button class="tint" id="flush" disabled>清空缓存</button><button class="tint" id="resetStats" disabled>重置统计</button></div>
 </div>
+<h3>UDP 转发</h3>
+<div class="card runtime">
+<div class="line"><small>活跃会话</small><strong id="udpLive">—</strong></div>
+<div class="line"><small>IPv4 / IPv6</small><span id="udpFamily">—</span></div>
+<div class="line"><small>上行 / 下行包</small><span id="udpPackets">—</span></div>
+<div class="line"><small>回包端口接收并转发</small><span id="udpRecovered">—</span></div>
+<div class="line"><small>空闲回收</small><span id="udpExpired">—</span></div>
+<div class="line"><small>本地丢包 / 错误</small><span id="udpFaults">—</span></div>
+<small>只统计核心能确认的丢包。转发失败可能同时计入错误。</small>
+</div>
 <p id="foot" class="note"></p>
 </section>
 <section id="db" hidden>
@@ -76,6 +86,12 @@
 </section>
 <section id="prefs" hidden>
 <h2>设置</h2>
+<h3>浏览器连接</h3>
+<div class="card runtime">
+<label class="line">Chrome 兼容模式<input type="checkbox" role="switch" id="quicCompat" disabled></label>
+<small id="quicState">默认保留 QUIC</small>
+<small>仅在绕过中国大陆模式下生效。若网页持续空白，可让 Chrome 的 UDP 443 请求快速失败，尝试改用 TCP。其他应用不受影响。</small>
+</div>
 <h3>DNS 管理</h3>
 <div class="card dnsIntro">
 <div class="line"><strong id="dnsNet">当前网络</strong><button id="dnsTest" class="tint" disabled>重新测速</button></div>

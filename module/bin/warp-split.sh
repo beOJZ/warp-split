@@ -2,11 +2,14 @@
 export PATH="/data/adb/ksu/bin:/data/adb/ap/bin:/system/bin:/vendor/bin:$PATH"
 
 MODDIR="${0%/*}/.."
+MODDIR_ABS="$(readlink -f "$MODDIR")"
 CORE_BIN="$MODDIR/bin/warp-split-core"
 DATA_DIR="/data/adb/warp_split"
 GEO_DIR="$DATA_DIR/data"
 CONF_FILE="$DATA_DIR/warp_split.conf"
 PID_FILE="$DATA_DIR/daemon.pid"
+DAEMON_ID="$DATA_DIR/daemon.identity"
+QUIC_STATE="$DATA_DIR/chrome.compat"
 CORE_PID_FILE="$DATA_DIR/core.pid"
 LOG_FILE="$DATA_DIR/warp_split.log"
 CORE_LOG_FILE="$DATA_DIR/core.log"
@@ -73,12 +76,18 @@ with_lock() {
 daemon_alive() {
     case "$1" in ''|*[!0-9]*) return 1;; esac
     [ -r "/proc/$1/cmdline" ] || return 1
-    tr '\000' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q '/warp-split\.sh daemon '
+    local args
+    args="$(tr '\000' ' ' < "/proc/$1/cmdline" 2>/dev/null)"
+    case "$args" in
+        "$MODDIR_ABS/bin/warp-split.sh daemon "|"/system/bin/sh $MODDIR_ABS/bin/warp-split.sh daemon "|"sh $MODDIR_ABS/bin/warp-split.sh daemon ") return 0;;
+        *) return 1;;
+    esac
 }
 
 load_conf() {
     AUTO_DIRECT=""
     AUTO_PROXY=""
+    QUIC_COMPAT=0
     ACCESS_LOG=1
     ENABLED=1
     MODE="bypass_cn"
@@ -102,6 +111,7 @@ load_conf() {
     if [ -z "$AUTO_PROXY" ] && [ "$PROXY_DNS" = "1.1.1.1:53,8.8.8.8:53" ]; then AUTO_PROXY=1; fi
     [ "$AUTO_DIRECT" = 1 ] || AUTO_DIRECT=0
     [ "$AUTO_PROXY" = 1 ] || AUTO_PROXY=0
+    [ "$QUIC_COMPAT" = 1 ] || QUIC_COMPAT=0
     case "$ACCESS_LOG" in 1) ;; *) ACCESS_LOG=0;; esac
 }
 
@@ -239,7 +249,46 @@ get_direct_table() {
     fi
 }
 
+clear_compat() {
+    local tool
+    for tool in ipt ip6t; do
+        "$tool" -t filter -D OUTPUT -m mark --mark "$MARK_TPROXY" -p udp --dport 443 -j WARP_SPLIT_QUIC 2>/dev/null
+        "$tool" -t filter -F WARP_SPLIT_QUIC 2>/dev/null
+        "$tool" -t filter -X WARP_SPLIT_QUIC 2>/dev/null
+    done
+    rm -f "$QUIC_STATE"
+}
+
+# Only Chrome datagrams already selected for TPROXY, never the outer tunnel.
+install_compat() {
+    local tool="$1" uid
+    "$tool" -t filter -N WARP_SPLIT_QUIC || return 1
+    for uid in $2; do
+        case "$uid" in ''|*[!0-9]*) return 1;; esac
+        "$tool" -t filter -A WARP_SPLIT_QUIC -m owner --uid-owner "$uid" -j REJECT || return 1
+    done
+    "$tool" -t filter -I OUTPUT 1 -m mark --mark "$MARK_TPROXY" -p udp --dport 443 -j WARP_SPLIT_QUIC
+}
+
+sync_compat() {
+    local uids
+    if [ "$QUIC_COMPAT" != 1 ]; then
+        [ ! -f "$QUIC_STATE" ] || clear_compat
+        return 0
+    fi
+    [ ! -f "$QUIC_STATE" ] || return 0
+    uids="$(get_pkg_uids com.android.chrome)"
+    [ -n "$uids" ] || { log "未找到 Chrome，未启用兼容模式"; return 1; }
+    if install_compat ipt "$uids" && install_compat ip6t "$uids" && echo 1 > "$QUIC_STATE"; then
+        return 0
+    fi
+    clear_compat
+    log "Chrome 兼容模式安装失败，已撤销"
+    return 1
+}
+
 clear_iptables() {
+    clear_compat
     # IPv4 mangle & nat
     ipt -t mangle -D PREROUTING -j WARP_SPLIT_PRE 2>/dev/null
     ipt -t mangle -D OUTPUT -j WARP_SPLIT_OUT 2>/dev/null
@@ -295,27 +344,51 @@ clear_ip_rules() {
     rm -f "$RULES"
 }
 
+# A module update can unlink the old executable, or lose core.pid after
+# a failed start. Never signal a process based on a port or PID alone.
+owned_core() {
+    local exe
+    case "$1" in ''|0|1|*[!0-9]*) return 1;; esac
+    exe="$(readlink "/proc/$1/exe" 2>/dev/null)" || return 1
+    case "$exe" in "$MODDIR_ABS/bin/warp-split-core"|"$MODDIR_ABS/bin/warp-split-core (deleted)") ;; *) return 1;; esac
+    tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -Fxq -- '-tproxy-port'
+}
+
+stop_owned_core() {
+    local i=0
+    owned_core "$1" || return 0
+    kill "$1" 2>/dev/null
+    while owned_core "$1"; do
+        i=$((i+1))
+        if [ "$i" = 15 ]; then kill -9 "$1" 2>/dev/null; fi
+        [ "$i" -lt 25 ] || { log "旧核心未能退出 PID=$1"; return 1; }
+        sleep 0.1
+    done
+}
+
 stop_core() {
     if [ -f "$CORE_PID_FILE" ]; then
-        local cpid
-        cpid="$(cat "$CORE_PID_FILE" 2>/dev/null)"
-        if is_core_running; then
-            kill "$cpid" 2>/dev/null
-            sleep 0.3
-            is_core_running && kill -9 "$cpid" 2>/dev/null
-        fi
+        stop_owned_core "$(cat "$CORE_PID_FILE")" || return 1
         rm -f "$CORE_PID_FILE"
     fi
 }
 
+stop_orphans() {
+    local candidate
+    for candidate in $(pidof warp-split-core 2>/dev/null); do
+        stop_owned_core "$candidate" || return 1
+    done
+}
+
 is_core_running() {
-    if [ -f "$CORE_PID_FILE" ]; then
-        local cpid
-        cpid="$(cat "$CORE_PID_FILE" 2>/dev/null)"
-        case "$cpid" in ''|*[!0-9]*) return 1;; esac
-        [ "$(readlink "/proc/$cpid/exe")" = "$(readlink -f "$CORE_BIN")" ] && return 0
-    fi
-    return 1
+    [ -f "$CORE_PID_FILE" ] && owned_core "$(cat "$CORE_PID_FILE")"
+}
+
+ready_core() {
+    local info
+    info="$(control status 2>/dev/null)" || return 1
+    case "$info" in *\"pid\":${1},*) ;; *) return 1;; esac
+    case "$info" in *\"version\":\"$VERSION\"*) return 0;; *) return 1;; esac
 }
 
 control() {
@@ -336,9 +409,14 @@ reload_geo() {
 }
 
 start_core() {
-    stop_core
+    stop_core && stop_orphans || return 1
     if [ ! -x "$CORE_BIN" ]; then
         log "错误: 找不到可执行核心 $CORE_BIN，已跳过 TPROXY 拦截以防断网"
+        return 1
+    fi
+
+    if [ -z "$VERSION" ] || [ "$("$CORE_BIN" -version 2>/dev/null)" != "$VERSION" ]; then
+        log "模块与核心版本不匹配，请覆盖安装完整 ZIP 后重启"
         return 1
     fi
 
@@ -358,10 +436,10 @@ start_core() {
         </dev/null > "$CORE_LOG_FILE" 2>&1 &
 
     local cpid=$!
-    echo "$cpid" > "$CORE_PID_FILE"
+    echo "$cpid" > "$CORE_PID_FILE" || { kill "$cpid"; return 1; }
     local tries=0
     while kill -0 "$cpid" 2>/dev/null && [ "$tries" -lt 50 ]; do
-        if [ -S "$SOCKET" ] && control status >/dev/null 2>&1; then break; fi
+        if [ -S "$SOCKET" ] && ready_core "$cpid"; then break; fi
         tries=$((tries + 1))
         sleep 0.1
     done
@@ -554,7 +632,7 @@ apply_rules_internal() {
     core_alive="0"
     is_core_running && core_alive="1"
 
-    sig="${ENABLED}|${MODE}|${FIX_GOOGLE_PLAY}|${vpn_tbl}|${direct_tbl}|$VPN_IFACE|$TPROXY_PORT|$DNS_PORT|$PLAY_STORE_PKG|$network_key"
+    sig="$VERSION|${ENABLED}|${MODE}|${FIX_GOOGLE_PLAY}|${vpn_tbl}|${direct_tbl}|$VPN_IFACE|$TPROXY_PORT|$DNS_PORT|$PLAY_STORE_PKG|$network_key"
     policy="$AUTO_DIRECT|$AUTO_PROXY|$ACCESS_LOG|${CN_DNS}|${PROXY_DNS}|${CUSTOM_DIRECT_DOMAINS}|${CUSTOM_PROXY_DOMAINS}"
     old_sig=""
     [ -f "$STATE_FILE" ] && old_sig="$(cat "$STATE_FILE" 2>/dev/null)"
@@ -570,6 +648,9 @@ apply_rules_internal() {
             configure_core configure >/dev/null || { log "热重载失败，保留原配置"; return 1; }
             printf '%s\n' "$policy" > "$POLICY_FILE"
             log "已热重载 DNS、自定义域名与记录设置"
+        fi
+        if [ "$core_alive" = 1 ] && [ "$MODE" = bypass_cn ] && [ -n "$direct_tbl" ]; then
+            sync_compat || return 1
         fi
         return 0
     fi
@@ -597,6 +678,7 @@ apply_rules_internal() {
         [ "$(get_vpn_table)" = "$vpn_tbl" ] || { cleanup; return 1; }
         printf '%s\n' "$policy" > "$POLICY_FILE"
         apply_bypass_cn_rules "$vpn_tbl" "$direct_tbl"
+        sync_compat || log "保持 QUIC 默认行为"
         control dns-ready >/dev/null || log "DNS 测速初始化失败"
     else
         return 1
@@ -654,7 +736,7 @@ stop_daemon() {
     if daemon_alive "$pid"; then
         kill "$pid" 2>/dev/null
     fi
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" "$DAEMON_ID"
     cleanup
     log "守护进程已停止并清理模块规则"
 }
@@ -663,14 +745,21 @@ register_daemon() {
     local old_pid
     old_pid="$(cat "$PID_FILE" 2>/dev/null)"
     if daemon_alive "$old_pid"; then
-        log "守护进程已在运行 (PID=$old_pid)"
-        return 1
+        if [ "$(cat "$DAEMON_ID" 2>/dev/null)" = "$old_pid $VERSION" ]; then
+            log "守护进程已在运行 (PID=$old_pid)"
+            return 1
+        fi
+        # Transfer ownership under operation.lock. Old exit traps check daemon.pid.
+        log "升级接管旧守护进程 PID=$old_pid"
+        kill "$old_pid" 2>/dev/null || return 1
     fi
     echo "$$" > "$PID_FILE" || return 1
+    echo "$$ $VERSION" > "$DAEMON_ID" || return 1
     # The v0.2.0 mkdir lock is obsolete. Only remove an empty directory.
     rmdir "$DATA_DIR/.lock" 2>/dev/null || :
     log "WARP Split $VERSION 守护进程已启动 (PID=$$)"
     cleanup
+    stop_orphans || return 1
     for file in "$DATA_DIR"/owned.rules.*; do
         [ -f "$file" ] && [ "$file" != "$RULES" ] && rm -f "$file"
     done
@@ -679,7 +768,7 @@ register_daemon() {
 
 daemon_exit() {
     [ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] || return 0
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" "$DAEMON_ID"
     cleanup
 }
 
@@ -738,6 +827,8 @@ print_status() {
     fi
     echo "AUTO_DIRECT=$AUTO_DIRECT"
     echo "AUTO_PROXY=$AUTO_PROXY"
+    echo "QUIC_COMPAT=$QUIC_COMPAT"
+    if [ -f "$QUIC_STATE" ]; then echo QUIC_ACTIVE=1; else echo QUIC_ACTIVE=0; fi
     echo "ACCESS_LOG=$ACCESS_LOG"
     echo "VPN_IFACE=$VPN_IFACE"
     local gip_sz gsite_sz
@@ -745,7 +836,7 @@ print_status() {
     gsite_sz=$(wc -c < "$GEO_DIR/geosite.dat" 2>/dev/null || echo 0)
 
     echo "VERSION=$VERSION"
-    echo "CORE_VERSION=$(sed -n 's/.*WARP Split Core \([^ ]*\) starting.*/\1/p' "$CORE_LOG_FILE" 2>/dev/null | head -1)"
+    echo "CORE_VERSION=$(printf '%s' "$api_json" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
     echo "DIRECT_IFACE=$(awk -v t="$direct_tbl" '$1==t {print $2;exit}' /data/misc/net/rt_tables)"
     echo "GEOIP_MTIME=$(stat -c %Y "$GEO_DIR/geoip.dat" 2>/dev/null)"
     echo "GEOSITE_MTIME=$(stat -c %Y "$GEO_DIR/geosite.dat" 2>/dev/null)"
