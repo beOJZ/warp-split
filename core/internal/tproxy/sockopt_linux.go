@@ -38,6 +38,11 @@ func setMarkControl(mark int) func(network, address string, c syscall.RawConn) e
 		var sockErr error
 		if err := c.Control(func(fd uintptr) {
 			sockErr = syscall.SetsockoptInt(int(fd), solSocket, soMark, mark)
+			// Leave encapsulation headroom for large TCP writes on the VPN path.
+			// Never change direct traffic, UDP, or the system interface MTU.
+			if sockErr == nil && mark == MarkProxy && (network == "tcp4" || network == "tcp6" || network == "tcp") {
+				_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, 1040)
+			}
 		}); err != nil {
 			return err
 		}

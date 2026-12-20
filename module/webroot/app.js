@@ -1,7 +1,32 @@
 'use strict';
 try { window.ksu?.enableEdgeToEdge?.(true) } catch { /* Older managers retain native padding. */ }
 const header=document.querySelector('header');
-addEventListener('scroll',()=>header.classList.toggle('scrolled',scrollY>1),{passive:true});
+const main=document.querySelector('main');
+main.addEventListener('scroll',()=>header.classList.toggle('scrolled',main.scrollTop>1),{passive:true});
+// KSU resizes the entire WebView for the IME. Other hosts resize only visualViewport.
+const root=document.documentElement;
+let fullHeight=innerHeight,fullWidth=innerWidth,ime=false;
+function updateViewport(){
+ const vv=window.visualViewport;
+ const height=Math.min(innerHeight,vv?.height||innerHeight);
+ const focused=document.activeElement?.matches('input:not([type=checkbox]),textarea');
+ if(Math.abs(innerWidth-fullWidth)>64){fullHeight=innerHeight;fullWidth=innerWidth}
+ if(!ime&&!focused)fullHeight=innerHeight;
+ const shrunk=fullHeight-height>Math.max(95,fullHeight*.16);
+ ime=!!(shrunk&&(focused||ime));
+ root.classList.toggle('ime',ime);
+ root.style.setProperty('--ime-overlap',Math.max(0,innerHeight-height-(vv?.offsetTop||0))+'px');
+ if(ime&&focused)requestAnimationFrame(()=>{
+  const field=document.activeElement;
+  if(!field?.matches('textarea,input'))return;
+  const rect=field.getBoundingClientRect(),edge=Math.min(main.getBoundingClientRect().bottom,height+(vv?.offsetTop||0))-14;
+  if(rect.bottom>edge)main.scrollTop+=rect.bottom-edge;
+ });
+}
+window.addEventListener('resize',updateViewport);
+window.visualViewport?.addEventListener('resize',updateViewport);
+document.addEventListener('focusin',updateViewport);
+document.addEventListener('focusout',()=>setTimeout(updateViewport,120));
 const $ = id => document.getElementById(id);
 const text = (id,value) => { $(id).textContent=value };
 const icons = {
@@ -31,12 +56,27 @@ function exec(cmd){
   if(typeof window.ksu?.exec!=='function')return reject(Error('请从 KernelSU 管理器打开模块页面'));
   const key='ws_'+Date.now()+'_'+(++pending);
   const timer=setTimeout(()=>{delete window[key];reject(Error('命令超时，请刷新状态'))},20000);
-  window[key]=(code,out,err)=>{
+  const finish=(code,out,err)=>{
    clearTimeout(timer);delete window[key];
    if(Number(code)===0)resolve((out||'').replace(/\r/g,''));
    else reject(Error(err||'操作失败，请检查模块日志'));
   };
-  window.ksu.exec(cmd,'{}',key);
+  // exec blocks the WebView until the root shell exits. Stream asynchronous
+  // stdout lines when supported, preserving the same join semantics as exec.
+  try{
+   if(typeof window.ksu.spawn==='function'){
+    const out=[],err=[];
+    const sink=lines=>({emit:(event,line)=>{if(event==='data')lines.push(line)}});
+    window[key]={stdout:sink(out),stderr:sink(err),emit(event,code){
+     if(event==='exit')finish(code,out.join('\n'),err.join('\n'));
+     else if(event==='error')finish(1,'',code?.message);
+    }};
+    window.ksu.spawn(cmd,'[]','{}',key);
+   }else{
+    window[key]=finish;
+    window.ksu.exec(cmd,'{}',key);
+   }
+  }catch(e){clearTimeout(timer);delete window[key];reject(e)}
  });
 }
 const run = args=>exec('/system/bin/sh '+script+' '+args);
@@ -107,7 +147,7 @@ async function tick(){
  try{
   const next=JSON.parse(await run(requested==='log'?'records':'sample'));
   if(document.hidden||page!==requested||writing||loading||lastFull!==token||epoch!==revision)return;
-  if(!next.pid||next.pid!==stats.pid)return refresh();
+  if(!next.pid||(stats.pid&&next.pid!==stats.pid))return refresh();
   stats=next;render();
  }catch{sample=null;await refresh()}finally{sampling=false}
 }
@@ -135,7 +175,7 @@ function render(){
  text('detail',active?(global?'使用官方隧道':'大陆直连 · 其他走隧道'):!enabled?'已停止接管流量':!connected?'连接 Cloudflare One 后自动生效':!physical?'出口切换中，暂停直连':'请查看守护进程日志');
  $('toggle').setAttribute('aria-checked',String(enabled));
  modes.forEach(e=>e.setAttribute('aria-pressed',String(kv.MODE===e.dataset.mode)));
- text('version',kv.VERSION||'v0.4.0');
+ text('version',kv.VERSION||'v0.4.1');
  $('iface').parentElement.querySelector('i').innerHTML=icon(/^rmnet|^ccmni/.test(kv.DIRECT_IFACE)?'cell':'wifi');
  text('iface',kv.DIRECT_IFACE||'—');text('direct',physical?'路由表 '+kv.DIRECT_TABLE:'未识别默认网络');
  const mobile=/^(rmnet|ccmni|pdp|wwan)/.test(kv.DIRECT_IFACE);
@@ -143,7 +183,8 @@ function render(){
  text('simName',kv.SIM_SLOT?'默认 SIM '+kv.SIM_SLOT+' · '+(kv.CARRIER||'未知运营商'):'默认数据卡未知');
  text('tun',connected?(kv.VPN_IFACE||'tun0'):'—');text('vpn',connected?'路由表 '+kv.VPN_TABLE:'未接管');
  const d=stats.direct_conns||0,p=stats.proxy_conns||0;
- text('dc',count(d));text('pc',count(p));text('dnsNum',count(stats.dns_direct_hits)+' / '+count(stats.dns_proxy_hits));
+ text('dc',stats.pid?count(d):'—');text('pc',stats.pid?count(p):'—');
+ text('dnsNum',stats.pid?count(stats.dns_direct_hits)+' / '+count(stats.dns_proxy_hits):'—');
  $('bar').classList.toggle('empty',!(d+p));$('bar').firstElementChild.style.width=(100*d/(d+p||1))+'%';
  text('foot',(kv.CORE==='running'?'核心 '+(kv.CORE_VERSION||'运行中'):'核心待机')+'  ·  '+(kv.DAEMON==='running'?'守护进程运行中':'守护进程未运行')+'  ·  '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));
  if(!editing)fields.forEach(k=>{if(document.activeElement!==$(k))$(k).value=kv[k]||''});
@@ -166,13 +207,19 @@ async function refresh(manual=false){
  try{
   const requested=page,epoch=revision;
   const [head,tail='']=(await run(page==='log'?'status':'summary')).split('---CORE_JSON---\n');
-  const [json,rest='']=tail.split('---RULES_V4---\n'),[rules,logs='']=rest.split('---LOGS---\n');
+  const [json,rest='']=tail.split(/^---RULES_V4---$/m),[rules,logs='']=rest.split(/^---LOGS---$/m);
   const next={};for(const line of head.split('\n')){const i=line.indexOf('=');if(i>0)next[line.slice(0,i)]=line.slice(i+1).trim()}
   if(!next.MODE)throw Error('未能读取模块状态');
   if(writing)return;
   if(document.hidden)return;
   if(requested!==page||epoch!==revision){setTimeout(()=>refresh(),0);return}
-  lastFull=Date.now();kv=next;try{stats=JSON.parse(json||'{}')}catch{stats={}}
+  let report;
+  try{report=JSON.parse(json.trim())}catch{report={}}
+  if(next.CORE==='running'&&!report.pid){
+   try{report=JSON.parse(await run(requested==='log'?'records':'sample'))}catch{report={}}
+   if(epoch!==revision||requested!==page||document.hidden)return;
+  }
+  lastFull=Date.now();kv=next;stats=report;
   if(page==='db'&&progressState.Files&&!job)renderDB(progressState,geoBusy);
   text('rules',rules.trim()||'暂无策略');text('daemonLogs',logs.trim()||'暂无日志');render();
   if(manual)toast('状态已刷新');
@@ -283,13 +330,23 @@ async function startGeo(action){
 }
 $('check').onclick=()=>startGeo('check');
 $('update').onclick=()=>startGeo('update');
+const positions=new Map();
+let switchId=0;
 for(const button of document.querySelectorAll('nav button')){
  button.onclick=async()=>{
+  if(page===button.dataset.page){main.scrollTop=0;return}
+  positions.set(page,main.scrollTop);
+  const id=++switchId;
   page=button.dataset.page;
   for(const s of document.querySelectorAll('main>section'))s.hidden=s.id!==page;
   document.querySelector('nav [aria-current]')?.removeAttribute('aria-current');
   button.setAttribute('aria-current','page');
-  window.scrollTo(0,0);sample=null;if(page!=='log'){$('traffic').replaceChildren();delete stats.recent_logs}refresh();
+  main.scrollTop=positions.get(page)||0;
+  if(page!=='log'){$('traffic').replaceChildren();delete stats.recent_logs}
+  // Paint the destination and indicator before invoking the native bridge.
+  await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+  if(id!==switchId||document.hidden)return;
+  if(page==='log'||!kv.MODE||Date.now()-lastFull>5000)refresh();
   if(page==='db'){
    await pollGeo();
    if(!checkedOnce&&!geoBusy&&(!progressState.Checked||Date.now()-Date.parse(progressState.Checked)>21600000))startGeo('auto');

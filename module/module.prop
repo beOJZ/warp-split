@@ -1,6 +1,6 @@
 id=warp_split
 name=WARP Split for Cloudflare One
-version=v0.4.0
-versionCode=40
+version=v0.4.1
+versionCode=41
 author=WARP-Split
 description=保留官方 Cloudflare One (Zero Trust / MASQUE)，内置 GeoIP/GeoSite 域名+IP 透明分流与分流 DNS，支持绕过大陆与全局模式，并固定修复 Google Play 商店。
