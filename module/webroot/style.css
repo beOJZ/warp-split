@@ -65,7 +65,15 @@ nav{touch-action:manipulation;user-select:none;background:var(--nav)}
 nav button{width:100%;height:54px;transition:none;touch-action:manipulation}
 nav button:active{transform:none}
 nav i{transition:none}
-html.ime nav{display:none}
+/* Keep the same bottom edge. Only the scrollable content loses space. */
+html.bar-pinned body{
+  overflow:clip;
+  grid-template-rows:auto minmax(0,1fr) clamp(0px,calc(100% - var(--bar-y)),var(--bar-size));
+}
+html.bar-pinned nav{
+  position:absolute;top:var(--bar-y);left:0;height:var(--bar-size);
+  padding-bottom:calc(var(--bar-size) - 62px);
+}
 html.ime #toast{bottom:12px}
 html.ime main{padding-bottom:calc(24px + var(--ime-overlap,0px))}
 @media(min-width:720px){

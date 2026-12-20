@@ -3,30 +3,54 @@ try { window.ksu?.enableEdgeToEdge?.(true) } catch { /* Older managers retain na
 const header=document.querySelector('header');
 const main=document.querySelector('main');
 main.addEventListener('scroll',()=>header.classList.toggle('scrolled',main.scrollTop>1),{passive:true});
-// KSU resizes the entire WebView for the IME. Other hosts resize only visualViewport.
+// Hold the bar at its original screen coordinates throughout the IME animation.
+// KSU resizes the WebView, while some other hosts only resize visualViewport.
 const root=document.documentElement;
-let fullHeight=innerHeight,fullWidth=innerWidth,ime=false;
+const nav=document.querySelector('nav');
+const editable=()=>document.activeElement?.matches('input:not([type=checkbox]),textarea');
+let anchor=null,releaseTimer;
+function pinBar(){
+ if(anchor)return;
+ const box=nav.getBoundingClientRect();
+ anchor={width:innerWidth,height:innerHeight,visual:window.visualViewport?.height||innerHeight};
+ root.style.setProperty('--bar-y',box.top+'px');
+ root.style.setProperty('--bar-size',box.height+'px');
+ root.classList.add('bar-pinned');
+}
+function releaseBar(){
+ clearTimeout(releaseTimer);
+ anchor=null;
+ root.classList.remove('bar-pinned','ime');
+ root.style.removeProperty('--bar-y');
+ root.style.removeProperty('--bar-size');
+ root.style.removeProperty('--ime-overlap');
+}
 function updateViewport(){
+ if(!anchor)return;
+ clearTimeout(releaseTimer);
+ if(Math.abs(innerWidth-anchor.width)>32||innerHeight>anchor.height+1){
+  releaseBar();
+  if(editable())pinBar();
+  return;
+ }
  const vv=window.visualViewport;
  const height=Math.min(innerHeight,vv?.height||innerHeight);
- const focused=document.activeElement?.matches('input:not([type=checkbox]),textarea');
- if(Math.abs(innerWidth-fullWidth)>64){fullHeight=innerHeight;fullWidth=innerWidth}
- if(!ime&&!focused)fullHeight=innerHeight;
- const shrunk=fullHeight-height>Math.max(95,fullHeight*.16);
- ime=!!(shrunk&&(focused||ime));
- root.classList.toggle('ime',ime);
- root.style.setProperty('--ime-overlap',Math.max(0,innerHeight-height-(vv?.offsetTop||0))+'px');
- if(ime&&focused)requestAnimationFrame(()=>{
-  const field=document.activeElement;
-  if(!field?.matches('textarea,input'))return;
-  const rect=field.getBoundingClientRect(),edge=Math.min(main.getBoundingClientRect().bottom,height+(vv?.offsetTop||0))-14;
-  if(rect.bottom>edge)main.scrollTop+=rect.bottom-edge;
+ const edge=height+(vv?.offsetTop||0);
+ const covered=innerHeight<anchor.height-1||height<anchor.visual-1;
+ root.classList.toggle('ime',covered);
+ root.style.setProperty('--ime-overlap',Math.max(0,innerHeight-edge)+'px');
+ if(!covered&&!editable())releaseTimer=setTimeout(releaseBar,180);
+ if(covered&&editable())requestAnimationFrame(()=>{
+  if(!anchor||!editable())return;
+  const rect=document.activeElement.getBoundingClientRect();
+  const visible=Math.min(main.getBoundingClientRect().bottom,edge)-14;
+  if(rect.bottom>visible)main.scrollTop+=rect.bottom-visible;
  });
 }
+document.addEventListener('focusin',()=>{if(editable()){pinBar();updateViewport()}});
+document.addEventListener('focusout',()=>requestAnimationFrame(updateViewport));
 window.addEventListener('resize',updateViewport);
 window.visualViewport?.addEventListener('resize',updateViewport);
-document.addEventListener('focusin',updateViewport);
-document.addEventListener('focusout',()=>setTimeout(updateViewport,120));
 const $ = id => document.getElementById(id);
 const text = (id,value) => { $(id).textContent=value };
 const icons = {
