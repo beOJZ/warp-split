@@ -387,7 +387,9 @@ is_core_running() {
 ready_core() {
     local info
     info="$(control status 2>/dev/null)" || return 1
-    case "$info" in *\"pid\":${1},*) ;; *) return 1;; esac
+    # The Go encoder currently emits pid last. Normalize the closing
+    # brace to a delimiter, matching the entire numeric value in any position.
+    case "${info%\}}," in *\"pid\":${1},*) ;; *) return 1;; esac
     case "$info" in *\"version\":\"$VERSION\"*) return 0;; *) return 1;; esac
 }
 

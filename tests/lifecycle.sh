@@ -31,6 +31,10 @@ pidof() { :; }
     ready_core 123 && fail "stale version"
     reply='{"version":"v0.5.1","pid":123,"uptime":0}'
     ready_core 123 || fail "current version"
+    reply='{"udp":{"active":0},"version":"v0.5.1","uptime":1,"rss":43696128,"pid":1636}'
+    ready_core 1636 || fail "real snapshot with pid last"
+    ready_core 163 && fail "pid suffix truncated"
+    ready_core 16360 && fail "pid suffix extended"
     daemon_alive() { [ "$1" = 42 ]; }
     kill() { echo "$*" >> "$TRACE"; }
     cleanup() { :; }
