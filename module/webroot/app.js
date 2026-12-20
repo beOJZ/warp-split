@@ -1,10 +1,14 @@
 'use strict';
+try { window.ksu?.enableEdgeToEdge?.(true) } catch { /* Older managers retain native padding. */ }
+const header=document.querySelector('header');
+addEventListener('scroll',()=>header.classList.toggle('scrolled',scrollY>1),{passive:true});
 const $ = id => document.getElementById(id);
 const text = (id,value) => { $(id).textContent=value };
 const icons = {
  refresh:'M20 5v6h-6M20 11a8 8 0 1 0-2 6',
  fork:'M6 21V13Q6 9 10 9H20M16 5l4 4-4 4M6 4V2M14 18h6',
  globe:'M22 12A10 10 0 1 1 2 12a10 10 0 0 1 20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20',
+ cell:'M4 19v-2m5 2v-6m5 6V9m5 10V5',
  wifi:'M2 8q10-8 20 0M5 12q7-6 14 0M8 16q4-4 8 0M12 20h.01',
  shield:'M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6',
  home:'M3 10l9-7 9 7v10H15v-7H9v7H3z',
@@ -36,6 +40,24 @@ function exec(cmd){
  });
 }
 const run = args=>exec('/system/bin/sh '+script+' '+args);
+// Prefer Android's active Material palette. A missing role keeps the built-in theme.
+const darkMode=matchMedia('(prefers-color-scheme: dark)');
+async function applyPalette(){
+ const scheme=darkMode.matches?'dark':'light';
+ const roles={accent:'primary',onAccent:'on_primary',hero:'primary_container',deep:'on_primary_container'};
+ const root=document.documentElement.style;
+ for(const key of Object.keys(roles))root.removeProperty('--'+key);
+ if(typeof window.ksu?.enableEdgeToEdge!=='function')return;
+ try{
+  const colors=await exec('for role in '+Object.values(roles).join(' ')+'; do cmd overlay lookup android android:color/system_${role}_'+scheme+' 2>/dev/null || echo unavailable; done');
+  if(darkMode.matches!==(scheme==='dark'))return;
+  const list=colors.trim().split('\n').map(x=>x.match(/#ff([a-f0-9]{6})$/i)?.[1]);
+  if(list.length!==4||list.some(x=>!x)||new Set(list).size<4)return;
+  Object.keys(roles).forEach((key,i)=>root.setProperty('--'+key,'#'+list[i]));
+ }catch{ /* System palette unavailable. */ }
+}
+darkMode.addEventListener('change',applyPalette);
+applyPalette();
 const count=n=>Number(n||0).toLocaleString('zh-CN');
 const size=n=>(Number(n||0)/1048576).toFixed(2)+' MB';
 const fmt=(x,time=false)=>{
@@ -63,7 +85,8 @@ function render(){
  text('detail',active?(global?'使用官方隧道':'大陆直连 · 其他走隧道'):!enabled?'已停止接管流量':!connected?'连接 Cloudflare One 后自动生效':!physical?'出口切换中，暂停直连':'请查看守护进程日志');
  $('toggle').setAttribute('aria-checked',String(enabled));
  modes.forEach(e=>e.setAttribute('aria-pressed',String(kv.MODE===e.dataset.mode)));
- text('version',kv.VERSION||'v0.3.0');
+ text('version',kv.VERSION||'v0.3.1');
+ $('iface').parentElement.querySelector('i').innerHTML=icon(/^rmnet|^ccmni/.test(kv.DIRECT_IFACE)?'cell':'wifi');
  text('iface',kv.DIRECT_IFACE||'—');text('direct',physical?'路由表 '+kv.DIRECT_TABLE:'未识别默认网络');
  text('tun',connected?'tun0':'—');text('vpn',connected?'路由表 '+kv.VPN_TABLE:'未接管');
  const d=stats.direct_conns||0,p=stats.proxy_conns||0;
